@@ -51,9 +51,10 @@ The Python and JavaScript bindings share the crate's version. Bump
 along with the version check in the Python tests.
 
 The same tag triggers the [bindings release workflow](../.github/workflows/release-bindings.yml).
-It runs the Python and JavaScript binding workflows at the tagged commit. It
-then publishes the manylinux, macOS, and Windows `abi3` wheels and the sdist to
-PyPI, and the packed tarball to npm. Versions already on a registry are skipped.
+It runs the Python and JavaScript binding workflows at the tagged commit, then
+publishes the packed tarball to npm; a version already on npm is skipped. The
+manylinux, macOS, and Windows `abi3` wheels and the sdist are kept as run
+artifacts: PyPI publishing is not set up yet.
 Run it manually with a ref to retry, or to publish bindings for an already
 released version. The C and C++ binding ships only as source in the tagged
 repository.
@@ -66,9 +67,8 @@ workflow, and environment. Protect that environment with reviewers and tag-only
 deployment rules; verify repository protections in GitHub rather than assuming
 this file configures them. Routine releases do not require a stored registry token.
 
-The bindings use the same arrangement: PyPI trusted publishing through the
-`pypi` environment and npm trusted publishing through the `npm` environment,
-both for `release-bindings.yml`. npm accepts a trusted publisher only for an
+The JavaScript binding uses the same arrangement: npm trusted publishing
+through the `npm` environment for `release-bindings.yml`. npm accepts a trusted publisher only for an
 existing package, so the first npm version must be published manually.
 
 ## Version policy
