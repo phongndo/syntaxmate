@@ -1,0 +1,32 @@
+# Syntaxmate
+
+> Rust-native TextMate syntax highlighting with bundled grammars and GitHub themes. Produces exact TextMate scope stacks, styled tokens, safe HTML, and ANSI output, with incremental highlighting and no native Oniguruma dependency. Python and JavaScript (WebAssembly) bindings and a C API share the same engine.
+
+Output is checked against vscode-textmate with vscode-oniguruma. Highlighting is bounded: when a limit stops complete highlighting the result is marked `Degraded` instead of failing, so check the status (or call `require_complete()`) when complete output matters. Ranges are UTF-8 byte offsets in Rust; the bindings convert to Python code points or JavaScript UTF-16 code units.
+
+## Docs
+
+- [README and API chooser](https://github.com/phongndo/syntaxmate/blob/main/README.md): which type to use for strings, files, editors, custom grammars and themes
+- [API reference](https://docs.rs/syntaxmate): rustdoc for `Highlighter`, `HighlightSession`, `Tokenizer`, `GrammarRegistry`, `Catalog`, `Theme`, renderers
+- [Rendering](https://github.com/phongndo/syntaxmate/blob/main/docs/rendering.md): HTML and ANSI options, light/dark output, class mode and stylesheets
+- [Compatibility](https://github.com/phongndo/syntaxmate/blob/main/docs/compatibility.md): line and range semantics, limits and `Degraded`, known boundaries and what is out of scope
+- [Examples](https://github.com/phongndo/syntaxmate/tree/main/examples): compiled examples for HTML, ANSI, custom grammars and themes, incremental use, path detection
+
+## Bindings
+
+- [Python](https://github.com/phongndo/syntaxmate/blob/main/bindings/python/README.md): `pip install syntaxmate`
+- [JavaScript](https://github.com/phongndo/syntaxmate/blob/main/bindings/wasm/README.md): `npm install syntaxmate`, Node and browsers
+- [C and C++](https://github.com/phongndo/syntaxmate/blob/main/bindings/c/README.md): source build from the repository
+
+## Agent skills
+
+- [Rust crate](https://github.com/phongndo/syntaxmate/blob/main/skills/syntaxmate/SKILL.md)
+- [Python](https://github.com/phongndo/syntaxmate/blob/main/skills/syntaxmate-python/SKILL.md)
+- [JavaScript](https://github.com/phongndo/syntaxmate/blob/main/skills/syntaxmate-js/SKILL.md)
+
+## Optional
+
+- [Assets and subset bundles](https://github.com/phongndo/syntaxmate/blob/main/docs/assets.md): ship only some languages, or load a bundle at runtime
+- [Language status](https://github.com/phongndo/syntaxmate/blob/main/docs/language-status.md): per-language validation ledger
+- [Architecture](https://github.com/phongndo/syntaxmate/blob/main/docs/architecture.md): ownership, caching, and the public contract
+- [Changelog](https://github.com/phongndo/syntaxmate/blob/main/CHANGELOG.md)

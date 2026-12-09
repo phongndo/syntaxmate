@@ -15,7 +15,8 @@ ANSI output, and no native Oniguruma dependency.
 [**Benchmarks**](benchmarks/competitors/README.md) ·
 [**Languages**](docs/language-status.md) ·
 [**Compatibility**](docs/compatibility.md) ·
-[**Contributing**](CONTRIBUTING.md)
+[**Contributing**](CONTRIBUTING.md) ·
+[**llms.txt**](llms.txt)
 
 ## Usage
 
@@ -39,6 +40,9 @@ println!("{}", html.as_str());
 For custom grammars, themes, and incremental use, start with the
 [compiled examples](examples). See [rendering](docs/rendering.md) for output
 options, light/dark output, and source/document pairing requirements.
+Semantic tokens, plist grammars, and Shiki transformers are out of scope; see
+[known boundaries](docs/compatibility.md#known-boundaries). Coding agents can
+use the [skills](skills) for the crate and each binding.
 
 ## Choosing an API
 
