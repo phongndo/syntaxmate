@@ -60,6 +60,24 @@ cannot inject escape sequences), and `include_default_background`. See
 `Theme.from_json` decodes `bytes` and `bytearray` as UTF-8; invalid UTF-8
 raises `InvalidInputError`.
 
+### Incomplete output
+
+`html()` and `ansi()` return a `Rendered`, a `str` subclass whose `complete`
+attribute is `False` when a resource limit degraded the output. For example, a
+line of 8 KiB or more is left unhighlighted: its text is still there, in the
+default style.
+
+```python
+out = hl.html(code, "rust")
+if not out.complete:
+    log.warning("some lines were too long to highlight")
+```
+
+`Rendered` otherwise behaves as a `str`. Operations that build a new string,
+such as `+`, slicing, or `strip()`, return a plain `str` without `complete`.
+JavaScript reports the same flag when you pass `withStatus: true`, and C through
+its `complete` out-parameter.
+
 ### Tokens
 
 `tokens()` returns flat arrays instead of one Python object per token. Each

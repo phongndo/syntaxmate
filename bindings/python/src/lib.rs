@@ -1,9 +1,9 @@
 //! Python extension module `syntaxmate._native`.
 //!
 //! A thin layer over `syntaxmate-boundary`: every highlighting call copies its
-//! input once, releases the GIL, and returns either a `str` or a [`Tokens`]
-//! buffer whose flat arrays are exposed as `memoryview`s rather than one Python
-//! object per token.
+//! input once, releases the GIL, and returns either a `str` (a `Rendered`
+//! subclass carrying `complete`) or a [`Tokens`] buffer whose flat arrays are
+//! exposed as `memoryview`s rather than one Python object per token.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Mutex, PoisonError};
@@ -12,7 +12,7 @@ use pyo3::exceptions::{PyIndexError, PyOverflowError, PyTypeError, PyValueError}
 use pyo3::prelude::*;
 use pyo3::pybacked::{PyBackedBytes, PyBackedStr};
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBytes, PyCFunction, PyDict, PyMemoryView, PyString, PyTuple};
+use pyo3::types::{PyBytes, PyCFunction, PyDict, PyMemoryView, PyString, PyTuple, PyType};
 use syntaxmate_boundary as boundary;
 use syntaxmate_boundary::{
     AnsiOptions, BoundaryError, Engine, ErrorKind, HtmlOptions, NO_COLOR, OffsetUnit, PackedStyle,
@@ -47,6 +47,15 @@ fn py_error(py: Python<'_>, error: BoundaryError) -> PyErr {
         },
         Err(err) => err,
     }
+}
+
+/// Wraps HTML or ANSI output in `syntaxmate.Rendered`, a `str` subclass that
+/// also carries the `complete` flag.
+fn rendered(py: Python<'_>, output: boundary::Rendered) -> PyResult<Bound<'_, PyAny>> {
+    static RENDERED: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+    RENDERED
+        .import(py, "syntaxmate._rendered", "Rendered")?
+        .call1((output.text, output.complete))
 }
 
 /// Runs `f` without the GIL, turning Rust panics into `InternalError`.
@@ -617,7 +626,7 @@ impl Highlighter {
         self.engine.detect(path.as_deref(), source)
     }
 
-    /// Highlights `code` to escaped HTML.
+    /// Highlights `code` to escaped HTML, returned as a `Rendered` `str`.
     #[pyo3(signature = (
         code, language, theme = None, *,
         include_wrapper = true, wrapper_class = Some("syntaxmate".to_owned()),
@@ -628,9 +637,9 @@ impl Highlighter {
         wrapper_class='syntaxmate', include_scopes=False, class_prefix=None)"
     )]
     #[allow(clippy::too_many_arguments)]
-    fn html(
+    fn html<'py>(
         &self,
-        py: Python<'_>,
+        py: Python<'py>,
         code: PyBackedStr,
         language: PyBackedStr,
         theme: Option<&Bound<'_, PyAny>>,
@@ -638,7 +647,7 @@ impl Highlighter {
         wrapper_class: Option<String>,
         include_scopes: bool,
         class_prefix: Option<String>,
-    ) -> PyResult<String> {
+    ) -> PyResult<Bound<'py, PyAny>> {
         let theme = theme_or_default(py, theme)?;
         let options = HtmlOptions {
             include_wrapper,
@@ -646,40 +655,34 @@ impl Highlighter {
             include_scopes,
             class_prefix,
         };
-        detached(py, || {
-            self.engine
-                .html(&language, &code, &theme, &options)
-                .map(|out| out.text)
-        })
+        let output = detached(py, || self.engine.html(&language, &code, &theme, &options))?;
+        rendered(py, output)
     }
 
-    /// Highlights `code` to 24-bit ANSI terminal text.
+    /// Highlights `code` to 24-bit ANSI terminal text, returned as a `Rendered` `str`.
     #[pyo3(signature = (
         code, language, theme = None, *,
         colors = true, sanitize_control_characters = true, include_default_background = false,
     ))]
     #[allow(clippy::too_many_arguments)]
-    fn ansi(
+    fn ansi<'py>(
         &self,
-        py: Python<'_>,
+        py: Python<'py>,
         code: PyBackedStr,
         language: PyBackedStr,
         theme: Option<&Bound<'_, PyAny>>,
         colors: bool,
         sanitize_control_characters: bool,
         include_default_background: bool,
-    ) -> PyResult<String> {
+    ) -> PyResult<Bound<'py, PyAny>> {
         let theme = theme_or_default(py, theme)?;
         let options = AnsiOptions {
             colors,
             sanitize_control_characters,
             include_default_background,
         };
-        detached(py, || {
-            self.engine
-                .ansi(&language, &code, &theme, &options)
-                .map(|out| out.text)
-        })
+        let output = detached(py, || self.engine.ansi(&language, &code, &theme, &options))?;
+        rendered(py, output)
     }
 
     /// Highlights `code` into flat token arrays.

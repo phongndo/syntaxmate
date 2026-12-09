@@ -2,6 +2,8 @@ import os
 from collections.abc import Iterator, Mapping
 from typing import Any, Literal, Optional, Tuple, Union, final
 
+from ._rendered import Rendered
+
 __all__ = [
     "Highlighter",
     "Session",
@@ -155,7 +157,8 @@ class Highlighter:
         wrapper_class: Optional[str] = "syntaxmate",
         include_scopes: bool = False,
         class_prefix: Optional[str] = None,
-    ) -> str: ...
+    ) -> Rendered:
+        """Escaped HTML; ``.complete`` is false if a resource limit degraded it."""
     def ansi(
         self,
         code: str,
@@ -165,7 +168,8 @@ class Highlighter:
         colors: bool = True,
         sanitize_control_characters: bool = True,
         include_default_background: bool = False,
-    ) -> str: ...
+    ) -> Rendered:
+        """24-bit ANSI text; ``.complete`` is false if a resource limit degraded it."""
     def tokens(
         self,
         code: str,

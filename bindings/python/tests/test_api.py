@@ -74,6 +74,34 @@ def test_ansi_options(hl):
     assert "\x1b" in hl.ansi("a\x1bb", "rust", colors=False, sanitize_control_characters=False)
 
 
+def test_html_and_ansi_report_completeness(hl):
+    import copy
+    import pickle
+
+    for render in (hl.html, hl.ansi):
+        out = render("let x = 1;", "rust")
+        assert isinstance(out, str) and isinstance(out, syntaxmate.Rendered)
+        assert out.complete is True
+        assert out == str(out) and type(str(out)) is str
+        assert hash(out) == hash(str(out))
+        # A line at the 8 KiB limit is left unhighlighted but still present.
+        long = "x" * 8192
+        degraded = render(f"fn a() {{}}\n{long}\nlet b = 1;\n", "rust")
+        assert degraded.complete is False
+        assert long in degraded
+        assert type(degraded + "") is str and type(degraded[:3]) is str
+        for clone in (
+            pickle.loads(pickle.dumps(degraded)),
+            pickle.loads(pickle.dumps(degraded, protocol=0)),
+            copy.copy(degraded),
+            copy.deepcopy(degraded),
+        ):
+            assert type(clone) is syntaxmate.Rendered
+            assert clone == degraded and clone.complete is False
+    with pytest.raises(AttributeError):
+        hl.html("x", "rust").complete = False  # type: ignore[misc]
+
+
 def test_tokens_index_python_strings(hl):
     tokens = hl.tokens(SOURCE, "javascript", include_scopes=True)
     assert tokens.unit == "codepoint"

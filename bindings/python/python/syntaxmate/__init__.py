@@ -27,6 +27,7 @@ from ._native import (
     Tokens,
 )
 from ._native import VERSION as __version__
+from ._rendered import Rendered
 
 __all__ = [
     "BOLD",
@@ -41,6 +42,7 @@ __all__ = [
     "InvalidInputError",
     "InvalidThemeError",
     "RenderError",
+    "Rendered",
     "Session",
     "Style",
     "SyntaxmateError",
