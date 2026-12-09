@@ -154,6 +154,9 @@ pub mod diagnostics {
         /// Whether the start-of-file anchor may match.
         pub allow_start_of_file: bool,
         /// Byte position allowed to match the continuation anchor, if any.
+        ///
+        /// A position past the end of the line or inside a UTF-8 character
+        /// never matches.
         pub continuation_position: Option<usize>,
     }
 
@@ -196,6 +199,9 @@ pub mod diagnostics {
     }
 
     /// Searches from a byte offset with explicit anchors, matcher choice, and fallback step budget.
+    ///
+    /// Every engine returns [`DiagnosticErrorKind::InvalidStart`](crate::DiagnosticErrorKind::InvalidStart)
+    /// when `from` is past the end of `line` or inside a UTF-8 character.
     pub fn match_regex(
         pattern: &str,
         line: &str,
@@ -204,10 +210,20 @@ pub mod diagnostics {
         engine: RegexEngine,
         fallback_budget: usize,
     ) -> Result<RegexMatchReport> {
+        if !line.is_char_boundary(from) {
+            return Err(Error::Diagnostic(crate::DiagnosticError::fallback(
+                pattern,
+                crate::engine::regex::FallbackError::InvalidStart { from },
+            )));
+        }
+        // No match can start or end at any other position, so `\G` cannot match.
+        let continuation = anchors
+            .continuation_position
+            .filter(|&position| line.is_char_boundary(position));
         let context = AnchorContext {
             allow_a: anchors.allow_start_of_file,
-            allow_g: anchors.continuation_position.is_some(),
-            g_pos: anchors.continuation_position.unwrap_or(0),
+            allow_g: continuation.is_some(),
+            g_pos: continuation.unwrap_or(0),
         };
         let (engine_name, result, steps) = match engine {
             RegexEngine::Auto => {

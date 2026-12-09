@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- A cloned `GrammarRegistry` now has its own identity. It accepts the
+  `GrammarId`s the original had issued when it was cloned, and rejects ids that
+  either registry issues afterwards with `GrammarErrorKind::ForeignGrammarId`.
+  Previously a clone could accept an id for a different grammar.
+- `GrammarRegistry::with_limits` raises zero limits to one, as documented,
+  instead of rejecting every grammar.
+- `Catalog::detect` finds Vim modelines the way Vim does: `vim:ft=python` with
+  no space now matches, and text such as `let regex: ft=c` no longer does. Emacs
+  lines that set other variables before `mode:`, such as
+  `-*- coding: utf-8; mode: python -*-`, now match.
+- `diagnostics::match_regex` reports `InvalidStart` from every engine when the
+  start is past the line or inside a character. A continuation position past
+  the line or inside a character never matches `\G`.
+
 ## 0.3.1 - 2026-12-09
 
 Security release: see advisory GHSA-wvgj-p5hr-6ccr. Untrusted input could make
