@@ -60,6 +60,7 @@ class Theme:
         """Parses a TextMate JSON theme from text, UTF-8 bytes, or a mapping.
 
         Any ``Mapping`` (at any nesting depth) serializes as a JSON object.
+        Bytes that are not valid UTF-8 raise ``InvalidInputError``.
         """
     @property
     def name(self) -> str: ...

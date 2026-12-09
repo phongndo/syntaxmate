@@ -57,6 +57,9 @@ HTML options (keyword-only) are `include_wrapper`, `wrapper_class`,
 cannot inject escape sequences), and `include_default_background`. See
 [rendering](https://github.com/phongndo/syntaxmate/blob/main/docs/rendering.md) for their exact behavior.
 
+`Theme.from_json` decodes `bytes` and `bytearray` as UTF-8; invalid UTF-8
+raises `InvalidInputError`.
+
 ### Tokens
 
 `tokens()` returns flat arrays instead of one Python object per token. Each

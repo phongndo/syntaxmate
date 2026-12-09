@@ -154,6 +154,10 @@ def test_errors(hl):
     with pytest.raises(syntaxmate.InvalidThemeError) as info:
         Theme.from_json("{not json")
     assert isinstance(info.value, ValueError)
+    for data in (b"\xff{}", bytearray(b'{"name": "\xe9"}')):
+        with pytest.raises(syntaxmate.InvalidInputError, match="not valid UTF-8") as info:
+            Theme.from_json(data)
+        assert isinstance(info.value, ValueError) and info.value.kind == "invalid_input"
     with pytest.raises(syntaxmate.InvalidBundleError):
         Highlighter.from_bundle(b"not a bundle")
     with pytest.raises(ValueError):

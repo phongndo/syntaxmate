@@ -190,8 +190,10 @@ impl Theme {
         let json: PyBackedStr = if data.is_instance_of::<PyString>() {
             data.extract()?
         } else if let Ok(bytes) = data.extract::<PyBackedBytes>() {
-            let text = std::str::from_utf8(&bytes)
-                .map_err(|error| PyValueError::new_err(format!("theme is not UTF-8: {error}")))?;
+            let text = std::str::from_utf8(&bytes).map_err(|error| {
+                let message = format!("theme JSON is not valid UTF-8: {error}");
+                py_error(py, BoundaryError::new(ErrorKind::InvalidInput, message))
+            })?;
             PyString::new(py, text).extract()?
         } else {
             let kwargs = PyDict::new(py);
