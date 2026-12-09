@@ -23,6 +23,9 @@ export async function main(): Promise<void> {
   const html: string = highlighter.html('x', { lang: 'rust', theme: 'github-dark', class: null })
   const ansi: string = highlighter.ansi('x', { lang: 'rust', theme: 'github-dark', colors: false })
   const lang: string | null = highlighter.detect({ path: 'a.rs' }) ?? highlighter.detect()
+  for (const json of ['{}', new Uint8Array(), new ArrayBuffer(0), new DataView(new ArrayBuffer(0))]) {
+    Theme.fromJson(json).free()
+  }
   {
     using theme = Theme.fromJson({ name: 'x' })
     const tokens: TokenBuffer = highlighter.tokens('x', { lang: 'rust', theme })

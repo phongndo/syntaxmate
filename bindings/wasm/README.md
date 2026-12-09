@@ -97,9 +97,12 @@ The TypeScript declarations in [lib/core.d.ts](https://github.com/phongndo/synta
   - `session({ lang, theme, includeScopes })` returns a `Session`.
   - `languages()`, `themes()`, `canonicalLanguage(idOrAlias)`, and
     `detect({ path, source })`.
-- `Theme.bundled(name)` and `Theme.fromJson(jsonStringOrObject)`, with `name`,
-  `defaultStyle`, and `stylesheet(classPrefix)`. `theme` options accept a
-  `Theme` or a bundled theme name; names are resolved once per highlighter.
+- `Theme.bundled(name)` and `Theme.fromJson(json)`, with `name`,
+  `defaultStyle`, and `stylesheet(classPrefix)`. `json` is a string, a parsed
+  object, or UTF-8 bytes (`Uint8Array`, `Buffer`, `ArrayBuffer`, or another
+  `ArrayBufferView`); invalid UTF-8 throws a `SyntaxmateError` of kind
+  `InvalidInput`. `theme` options accept a `Theme` or a bundled theme name;
+  names are resolved once per highlighter.
 - `Session.line(text)` highlights the next line, passed without its `\n`, and
   returns a one-line `TokenBuffer` with line-relative offsets. `reset()` returns
   to the start-of-document state.

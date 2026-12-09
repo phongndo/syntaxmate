@@ -53,8 +53,12 @@ export class Theme implements Freeable {
   private constructor()
   /** Loads a bundled theme by name, such as `github-dark`. */
   static bundled(name: string): Theme
-  /** Parses a TextMate/VS Code JSON theme from a string or parsed object. */
-  static fromJson(json: string | object): Theme
+  /**
+   * Parses a TextMate/VS Code JSON theme from a string, UTF-8 bytes (such as a
+   * `Buffer` from `readFileSync`), or a parsed object. Bytes that are not valid
+   * UTF-8 throw a {@link SyntaxmateError} of kind `'InvalidInput'`.
+   */
+  static fromJson(json: string | Uint8Array | ArrayBuffer | ArrayBufferView | object): Theme
   readonly name: string
   /** The theme's default foreground and background. */
   readonly defaultStyle: Style

@@ -90,6 +90,18 @@ export function toBytes(bytes) {
   throw new TypeError('syntaxmate: expected a Uint8Array, ArrayBuffer, or ArrayBufferView')
 }
 
+// Keeps a byte-order mark, as the Python and C bindings do for the same bytes.
+const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+const INVALID_INPUT = KINDS.indexOf('InvalidInput')
+
+function utf8(bytes, what) {
+  try {
+    return decoder.decode(toBytes(bytes))
+  } catch {
+    throw new SyntaxmateError(`${what} is not valid UTF-8`, INVALID_INPUT)
+  }
+}
+
 // wasm-bindgen does not type-check string arguments: a number or object
 // reaches Rust as a bogus pointer and traps with "memory access out of bounds".
 function string(value, name) {
@@ -137,10 +149,13 @@ export class Theme extends Handle {
     return new Theme(raw.RawTheme.bundled(string(name, 'name')))
   }
 
-  /** Parses a TextMate/VS Code JSON theme from a string or parsed object. */
+  /** Parses a TextMate/VS Code JSON theme from a string, UTF-8 bytes, or parsed object. */
   static fromJson(json) {
     assertReady()
-    const text = typeof json === 'string' ? json : JSON.stringify(json)
+    let text
+    if (typeof json === 'string') text = json
+    else if (json instanceof ArrayBuffer || ArrayBuffer.isView(json)) text = utf8(json, 'theme JSON')
+    else text = JSON.stringify(json)
     return new Theme(raw.RawTheme.fromJson(string(text, 'json')))
   }
 
