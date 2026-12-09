@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased
+
+Binding parity fixes for Python and JavaScript. The C ABI is unchanged.
+
+- Report whether HTML and ANSI output is complete, as the C binding's
+  `complete` out-parameter already does. A resource limit, such as an 8 KiB
+  line, leaves part of the source unhighlighted.
+  - Python: `html()` and `ansi()` return `Rendered`, a `str` subclass with a
+    read-only `complete` attribute. It compares, hashes, and pickles like the
+    string, so existing code keeps working.
+  - JavaScript: pass `withStatus: true` to `html()` or `ansi()` to get a
+    `Rendered` `{ text, complete }` instead of a string. Without it, both
+    return a string as before. In TypeScript, calls whose options omit
+    `withStatus`, including values typed `HtmlOptions` or `AnsiOptions`,
+    still return `string`; `ReturnType<Highlighter['html']>` is now
+    `string | Rendered`.
+- JavaScript: `Theme.fromJson` decodes a `Uint8Array`, `Buffer`,
+  `ArrayBuffer`, or other `ArrayBufferView` as UTF-8. It previously
+  serialized the bytes with `JSON.stringify` and silently returned an empty
+  theme. Invalid UTF-8 throws a `SyntaxmateError` of kind `InvalidInput`, and a
+  byte-order mark is kept, as in the other bindings.
+- JavaScript: boolean options (`includeWrapper`, `includeScopes`, `colors`,
+  `sanitizeControlCharacters`, `includeDefaultBackground`, `withStatus`) throw
+  `TypeError` for values that are not booleans. `'yes'` and `{}` previously
+  meant `false` and `2` meant `true`. `null` and `undefined` still select the
+  default.
+- Python: `Theme.from_json` raises `InvalidInputError` for bytes that are not
+  valid UTF-8, instead of a plain `ValueError` outside the `SyntaxmateError`
+  hierarchy. `InvalidInputError` subclasses `ValueError`, so existing handlers
+  still catch it.
+- The binding conformance fixtures record the `complete` flag of HTML and ANSI
+  output and add an oversized-line case, which the Python, JavaScript, and C++
+  runners check.
+
 ## 0.3.1 - 2026-12-09
 
 Security release: see advisory GHSA-wvgj-p5hr-6ccr. Untrusted input could make
