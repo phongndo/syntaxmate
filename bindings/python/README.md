@@ -181,8 +181,9 @@ symlinks into `assets/` because maturin rejects `../` paths in `license-files`;
 the sdist stores their contents.
 
 The tests include the shared [conformance fixtures](https://github.com/phongndo/syntaxmate/blob/main/bindings/conformance/README.md):
-every case must match the reference HTML, class-mode HTML, ANSI, token buffers
-in all three offset units, scopes, and session output exactly.
+every case must match the reference HTML, class-mode HTML, ANSI, their
+`complete` flags, token buffers in all three offset units, scopes, and session
+output exactly.
 
 ## Benchmark
 

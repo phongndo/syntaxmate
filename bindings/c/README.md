@@ -190,7 +190,7 @@ builds and runs [`tests/test_c.c`](tests/test_c.c) (shared library) and
 AddressSanitizer, LeakSanitizer (not on macOS, where Apple's toolchain lacks
 it), and UndefinedBehaviorSanitizer. The C++ test
 also runs every [conformance case](../conformance/README.md) and compares the
-output with `expected.json`.
+output, including the `complete` flag of HTML and ANSI, with `expected.json`.
 [`tests/test_fuzz.c`](tests/test_fuzz.c) feeds random byte sequences, invalid
 UTF-8, and random options through every text entry point and checks each
 result's invariants (status and out-handle, NUL-terminated UTF-8 output, token

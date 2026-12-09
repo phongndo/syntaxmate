@@ -51,7 +51,9 @@ def test_expected_covers_every_case():
 
 def test_html(case):
     case, theme, expected = case
-    assert HIGHLIGHTER.html(case["source"], case["language"], theme) == expected["html"]
+    html = HIGHLIGHTER.html(case["source"], case["language"], theme)
+    assert html == expected["html"]
+    assert html.complete == expected["htmlComplete"]
 
 
 def test_html_classes(case):
@@ -62,7 +64,9 @@ def test_html_classes(case):
 
 def test_ansi(case):
     case, theme, expected = case
-    assert HIGHLIGHTER.ansi(case["source"], case["language"], theme) == expected["ansi"]
+    ansi = HIGHLIGHTER.ansi(case["source"], case["language"], theme)
+    assert ansi == expected["ansi"]
+    assert ansi.complete == expected["ansiComplete"]
 
 
 @pytest.mark.parametrize(

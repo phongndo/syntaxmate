@@ -259,11 +259,15 @@ static void run_conformance(const std::string& dir) {
         if (c["theme"].kind == json::string) bundled = sm::theme::bundled(c["theme"].s);
         const sm::theme& theme = bundled ? *bundled : custom;
 
-        if (engine.html(language, source, theme) != want["html"].s) mismatch("html");
+        bool complete = !want["htmlComplete"].b;
+        if (engine.html(language, source, theme, {}, &complete) != want["html"].s) mismatch("html");
+        if (complete != want["htmlComplete"].b) mismatch("htmlComplete");
         sm::html_options classes;
         classes.class_prefix = "sm";
         if (engine.html(language, source, theme, classes) != want["htmlClasses"].s) mismatch("htmlClasses");
-        if (engine.ansi(language, source, theme) != want["ansi"].s) mismatch("ansi");
+        complete = !want["ansiComplete"].b;
+        if (engine.ansi(language, source, theme, {}, &complete) != want["ansi"].s) mismatch("ansi");
+        if (complete != want["ansiComplete"].b) mismatch("ansiComplete");
 
         const std::pair<const char*, sm::offset_unit> units[] = {
             {"utf8", sm::offset_unit::utf8},

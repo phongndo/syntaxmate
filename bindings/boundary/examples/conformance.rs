@@ -48,12 +48,20 @@ fn main() {
             .split('\n')
             .map(|line| buffer(&session.line(line).unwrap()))
             .collect();
+        let html = engine
+            .html(language, source, &theme, &HtmlOptions::default())
+            .unwrap();
+        let ansi = engine
+            .ansi(language, source, &theme, &AnsiOptions::default())
+            .unwrap();
         out.insert(
             case["name"].as_str().unwrap().to_owned(),
             json!({
-                "html": engine.html(language, source, &theme, &HtmlOptions::default()).unwrap().text,
+                "html": html.text,
+                "htmlComplete": html.complete,
                 "htmlClasses": engine.html(language, source, &theme, &classes).unwrap().text,
-                "ansi": engine.ansi(language, source, &theme, &AnsiOptions::default()).unwrap().text,
+                "ansi": ansi.text,
+                "ansiComplete": ansi.complete,
                 "tokens": {
                     "utf8": buffer(&tokens(OffsetUnit::Utf8, false)),
                     "utf16": buffer(&tokens(OffsetUnit::Utf16, false)),

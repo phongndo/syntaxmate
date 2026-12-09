@@ -36,13 +36,21 @@ for (const { name, language: lang, theme: themeName, source } of cases) {
   test(`conformance: ${name}`, () => {
     const want = expected[name]
     const theme = themeName ?? custom
-    assert.equal(highlighter.html(source, { lang, theme }), want.html, 'html')
+    assert.deepEqual(
+      highlighter.html(source, { lang, theme, withStatus: true }),
+      { text: want.html, complete: want.htmlComplete },
+      'html',
+    )
     assert.equal(
       highlighter.html(source, { lang, theme, classPrefix: 'sm' }),
       want.htmlClasses,
       'htmlClasses',
     )
-    assert.equal(highlighter.ansi(source, { lang, theme }), want.ansi, 'ansi')
+    assert.deepEqual(
+      highlighter.ansi(source, { lang, theme, withStatus: true }),
+      { text: want.ansi, complete: want.ansiComplete },
+      'ansi',
+    )
 
     const tokens = highlighter.tokens(source, { lang, theme })
     assert.ok(tokens.lineStarts instanceof Uint32Array)

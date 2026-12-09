@@ -9,6 +9,9 @@ output per case:
 
 - `html`: default HTML options; `htmlClasses`: class prefix `sm`.
 - `ansi`: default ANSI options.
+- `htmlComplete`, `ansiComplete`: the `complete` flag reported with `html`
+  and `ansi`. They are false only for `oversized-line`, whose 8 KiB line
+  reaches the default line limit.
 - `tokens.utf8`, `tokens.utf16`, `tokens.codePoint`: whole-document token
   buffers with `includeScopes` false.
 - `scopes`: the UTF-8 buffer's `tokenScopes` and `scopeStacks` with scopes on.
