@@ -203,6 +203,26 @@ test('lone UTF-16 surrogates use replacement characters without shifting offsets
   assert.equal(highlighter.ansi(source, options), highlighter.ansi(replacement, options))
 })
 
+test('withStatus reports whether html and ansi output is complete', () => {
+  const options = { lang: 'rust', theme: 'github-dark' }
+  const long = 'x'.repeat(8192)
+  const degraded = `fn a() {}\n${long}\nlet b = 1;\n`
+  for (const method of ['html', 'ansi']) {
+    const plain = highlighter[method]('let x = 1;', options)
+    assert.equal(typeof plain, 'string')
+    assert.equal(typeof highlighter[method]('let x = 1;', { ...options, withStatus: false }), 'string')
+    assert.deepEqual(highlighter[method]('let x = 1;', { ...options, withStatus: true }), {
+      text: plain,
+      complete: true,
+    })
+    const result = highlighter[method](degraded, { ...options, withStatus: true })
+    assert.equal(result.complete, false)
+    assert.equal(result.text, highlighter[method](degraded, options))
+    assert.ok(result.text.includes(long))
+    assert.throws(() => highlighter[method]('x', { ...options, withStatus: 1 }), TypeError)
+  }
+})
+
 test('oversized lines report degraded tokens and sessions recover after reset', () => {
   const options = { lang: 'rust', theme: 'github-dark' }
   const source = '😀'.repeat(8192)

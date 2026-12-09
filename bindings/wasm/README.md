@@ -91,8 +91,8 @@ bundle of `rust,typescript,javascript,json`.
 The TypeScript declarations in [lib/core.d.ts](https://github.com/phongndo/syntaxmate/blob/main/bindings/wasm/lib/core.d.ts) are the reference.
 
 - `Highlighter.fromBundle(bytes)`: decodes a grammar bundle.
-  - `html(code, { lang, theme, includeWrapper, class, includeScopes, classPrefix })`
-  - `ansi(code, { lang, theme, colors, sanitizeControlCharacters, includeDefaultBackground })`
+  - `html(code, { lang, theme, includeWrapper, class, includeScopes, classPrefix, withStatus })`
+  - `ansi(code, { lang, theme, colors, sanitizeControlCharacters, includeDefaultBackground, withStatus })`
   - `tokens(code, { lang, theme, includeScopes })` returns a `TokenBuffer`.
   - `session({ lang, theme, includeScopes })` returns a `Session`.
   - `languages()`, `themes()`, `canonicalLanguage(idOrAlias)`, and
@@ -133,6 +133,22 @@ when unset; `modifiers` is a bitset of `BOLD`, `ITALIC`, `UNDERLINE`, and
 `includeScopes`, `tokenScopes[i]` indexes `scopeStacks`, which lists scopes
 outermost first. Iterating a `TokenBuffer` yields token objects for convenience;
 that allocates per token.
+
+### Incomplete output
+
+A resource limit can degrade output: a line of 8 KiB or more, for example, is
+left unhighlighted, though its text is still there in the default style.
+`tokens()` reports this in `TokenBuffer.complete`. `html()` and `ansi()` return
+a plain string by default; pass `withStatus: true` to get a `Rendered`
+`{ text, complete }` instead:
+
+```js
+const { text, complete } = highlighter.html(code, { lang: 'rust', theme: 'github-dark', withStatus: true })
+if (!complete) console.warn('some lines were too long to highlight')
+```
+
+Python's `html()` and `ansi()` return a `str` subclass with the same
+`complete` attribute, and C reports it through a `complete` out-parameter.
 
 ### Class-mode HTML
 

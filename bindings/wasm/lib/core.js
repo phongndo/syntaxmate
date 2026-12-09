@@ -276,6 +276,11 @@ function flag(options, name, fallback) {
   return value
 }
 
+// Unpacks the raw `[text, complete]` pair that html() and ansi() return.
+function result([text, complete], withStatus) {
+  return withStatus ? { text, complete } : text
+}
+
 /** A highlighter over one grammar catalog. */
 export class Highlighter extends Handle {
   #themes = new Map()
@@ -319,10 +324,14 @@ export class Highlighter extends Handle {
     return this._raw.detect(optionalString(path, 'path'), string(source, 'source')) ?? null
   }
 
-  /** Highlights `code` to escaped HTML. */
+  /**
+   * Highlights `code` to escaped HTML. With `withStatus: true`, returns
+   * `{ text, complete }` instead of the string.
+   */
   html(code, options) {
     const theme = this.#theme(options)
-    return this._raw.html(
+    const withStatus = flag(options, 'withStatus', false)
+    const output = this._raw.html(
       lang(options),
       string(code, 'code'),
       theme,
@@ -331,12 +340,17 @@ export class Highlighter extends Handle {
       flag(options, 'includeScopes', false),
       optionalString(options.classPrefix, 'options.classPrefix'),
     )
+    return result(output, withStatus)
   }
 
-  /** Highlights `code` to 24-bit ANSI text for terminals. */
+  /**
+   * Highlights `code` to 24-bit ANSI text for terminals. With
+   * `withStatus: true`, returns `{ text, complete }` instead of the string.
+   */
   ansi(code, options) {
     const theme = this.#theme(options)
-    return this._raw.ansi(
+    const withStatus = flag(options, 'withStatus', false)
+    const output = this._raw.ansi(
       lang(options),
       string(code, 'code'),
       theme,
@@ -344,6 +358,7 @@ export class Highlighter extends Handle {
       flag(options, 'sanitizeControlCharacters', true),
       flag(options, 'includeDefaultBackground', false),
     )
+    return result(output, withStatus)
   }
 
   /** Highlights `code` into a {@link TokenBuffer}. */
