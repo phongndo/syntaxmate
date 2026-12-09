@@ -148,6 +148,30 @@ test('non-string arguments throw TypeError instead of trapping', () => {
   assert.match(highlighter.html('fn x() {}', options), /<span/)
 })
 
+test('boolean options reject non-boolean values instead of coercing them', () => {
+  const options = { lang: 'rust', theme }
+  const flags = {
+    html: ['includeWrapper', 'includeScopes'],
+    ansi: ['colors', 'sanitizeControlCharacters', 'includeDefaultBackground'],
+    tokens: ['includeScopes'],
+  }
+  for (const [method, names] of Object.entries(flags)) {
+    for (const name of names) {
+      for (const bad of ['yes', 'false', 0, 1, 2, {}, [], Symbol('x')]) {
+        assert.throws(() => highlighter[method]('x', { ...options, [name]: bad }), {
+          name: 'TypeError',
+          message: new RegExp(`options\\.${name} must be a boolean`),
+        })
+      }
+      // `null` and `undefined` select the default.
+      const plain = highlighter[method]('x', options)
+      assert.deepEqual(highlighter[method]('x', { ...options, [name]: undefined }), plain)
+      assert.deepEqual(highlighter[method]('x', { ...options, [name]: null }), plain)
+    }
+  }
+  assert.throws(() => highlighter.session({ ...options, includeScopes: 1 }), TypeError)
+})
+
 test('sessions and themes outlive the objects that created them', async () => {
   const own = await createHighlighter()
   const custom = Theme.bundled('github-light')

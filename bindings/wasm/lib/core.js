@@ -264,6 +264,18 @@ function lang(options) {
   return string(required(options, 'lang'), 'options.lang')
 }
 
+// wasm-bindgen passes booleans to WebAssembly as numbers without checking
+// them, so `'yes'` and `{}` would read as false and `2` as true. `null` and
+// `undefined` select the default, as for optional strings.
+function flag(options, name, fallback) {
+  const value = options[name]
+  if (value === undefined || value === null) return fallback
+  if (typeof value !== 'boolean') {
+    throw new TypeError(`syntaxmate: options.${name} must be a boolean, got ${typeof value}`)
+  }
+  return value
+}
+
 /** A highlighter over one grammar catalog. */
 export class Highlighter extends Handle {
   #themes = new Map()
@@ -314,9 +326,9 @@ export class Highlighter extends Handle {
       lang(options),
       string(code, 'code'),
       theme,
-      options.includeWrapper ?? true,
+      flag(options, 'includeWrapper', true),
       options.class === undefined ? 'syntaxmate' : optionalString(options.class, 'options.class'),
-      options.includeScopes ?? false,
+      flag(options, 'includeScopes', false),
       optionalString(options.classPrefix, 'options.classPrefix'),
     )
   }
@@ -328,9 +340,9 @@ export class Highlighter extends Handle {
       lang(options),
       string(code, 'code'),
       theme,
-      options.colors ?? true,
-      options.sanitizeControlCharacters ?? true,
-      options.includeDefaultBackground ?? false,
+      flag(options, 'colors', true),
+      flag(options, 'sanitizeControlCharacters', true),
+      flag(options, 'includeDefaultBackground', false),
     )
   }
 
@@ -339,7 +351,7 @@ export class Highlighter extends Handle {
     const theme = this.#theme(options)
     const names = []
     const packed = this._raw.tokens(
-      lang(options), string(code, 'code'), theme, options.includeScopes ?? false, names,
+      lang(options), string(code, 'code'), theme, flag(options, 'includeScopes', false), names,
     )
     return new TokenBuffer(packed, names)
   }
@@ -348,7 +360,7 @@ export class Highlighter extends Handle {
   session(options) {
     const theme = this.#theme(options)
     return new Session(
-      this._raw.session(lang(options), theme, options.includeScopes ?? false),
+      this._raw.session(lang(options), theme, flag(options, 'includeScopes', false)),
     )
   }
 

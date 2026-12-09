@@ -149,8 +149,10 @@ const css = Theme.bundled('github-light').stylesheet('sm')
 Engine failures throw `SyntaxmateError`, an `Error` with a stable `kind`
 (`UnknownLanguage`, `UnknownTheme`, `InvalidGrammar`, `InvalidTheme`,
 `InvalidBundle`, `InvalidInput`, `Render`, or `Internal`) and the matching
-numeric `code` shared with the other bindings. Missing required options and
-non-string text arguments throw `TypeError`.
+numeric `code` shared with the other bindings. Missing required options,
+non-string text arguments, and non-boolean values for boolean options (such as
+`includeWrapper: 'yes'`) throw `TypeError`; `null` or `undefined` selects an
+option's default.
 
 A Rust panic aborts the WebAssembly instance and surfaces as a
 `WebAssembly.RuntimeError`; discard the module after one.
