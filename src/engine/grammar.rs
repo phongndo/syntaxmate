@@ -705,6 +705,18 @@ where
     })
 }
 
+/// A begin rule's `captures`, the default for whichever of its begin and
+/// end/while capture sets are absent.
+///
+/// It is compiled once, at its first use, and the result is shared: as in
+/// vscode-textmate, which assigns each raw capture one rule ID however many
+/// sets use it. Compiling a copy per use would double the rules at every
+/// level of nested capture patterns.
+enum DefaultCaptures {
+    Raw(RawCaptures),
+    Compiled(Arc<CaptureSpec>),
+}
+
 #[derive(Debug, Default)]
 struct DevCompiler {
     next_rule: u32,
@@ -858,7 +870,6 @@ impl DevCompiler {
 
         let id = RuleId(self.next_rule);
         self.next_rule += 1;
-        let captures_default = raw.captures.clone();
         let body = if let Some(match_pattern) = raw.match_pattern {
             RuleBody::Match {
                 pattern: self.pattern_id(match_pattern),
@@ -866,20 +877,15 @@ impl DevCompiler {
                 name: raw.name.as_deref().map(|scope| self.scope_id(scope)),
             }
         } else if let Some(begin) = raw.begin {
+            let mut default_captures = DefaultCaptures::Raw(raw.captures);
             if let Some(while_pattern) = raw.while_pattern {
                 RuleBody::BeginWhile {
                     begin: self.pattern_id(begin),
                     while_pattern: self.pattern_id(while_pattern),
-                    begin_captures: self.capture_spec(if raw.begin_captures.is_empty() {
-                        captures_default.clone()
-                    } else {
-                        raw.begin_captures
-                    }),
-                    while_captures: self.capture_spec(if raw.while_captures.is_empty() {
-                        captures_default.clone()
-                    } else {
-                        raw.while_captures
-                    }),
+                    begin_captures: self
+                        .capture_spec_or_default(raw.begin_captures, &mut default_captures),
+                    while_captures: self
+                        .capture_spec_or_default(raw.while_captures, &mut default_captures),
                     name: raw.name.as_deref().map(|scope| self.scope_id(scope)),
                     content_name: raw
                         .content_name
@@ -895,16 +901,10 @@ impl DevCompiler {
                     // substituting a source scalar that could match real
                     // (albeit unusual) UTF-8 input.
                     end: self.pattern_id(raw.end.unwrap_or_default()),
-                    begin_captures: self.capture_spec(if raw.begin_captures.is_empty() {
-                        captures_default.clone()
-                    } else {
-                        raw.begin_captures
-                    }),
-                    end_captures: self.capture_spec(if raw.end_captures.is_empty() {
-                        captures_default.clone()
-                    } else {
-                        raw.end_captures
-                    }),
+                    begin_captures: self
+                        .capture_spec_or_default(raw.begin_captures, &mut default_captures),
+                    end_captures: self
+                        .capture_spec_or_default(raw.end_captures, &mut default_captures),
                     name: raw.name.as_deref().map(|scope| self.scope_id(scope)),
                     content_name: raw
                         .content_name
@@ -1037,6 +1037,26 @@ impl DevCompiler {
         }
     }
 
+    /// Compiles `specific` captures, or the rule's shared `captures` default
+    /// when they are absent.
+    fn capture_spec_or_default(
+        &mut self,
+        specific: RawCaptures,
+        default: &mut DefaultCaptures,
+    ) -> Arc<CaptureSpec> {
+        if !specific.is_empty() {
+            return self.capture_spec(specific);
+        }
+        match default {
+            DefaultCaptures::Compiled(spec) => Arc::clone(spec),
+            DefaultCaptures::Raw(raw) => {
+                let spec = self.capture_spec(std::mem::take(raw));
+                *default = DefaultCaptures::Compiled(Arc::clone(&spec));
+                spec
+            }
+        }
+    }
+
     fn capture_entry(&mut self, capture: RawCapture) -> CaptureEntry {
         CaptureEntry {
             name: capture.name().map(|scope| self.scope_id(scope)),
@@ -1154,6 +1174,89 @@ mod tests {
         };
         assert_eq!(grammar.rules[0].id, RuleId(0));
         assert!(grammar.rule(RuleId(1)).is_some());
+    }
+
+    /// `{"begin":"(a)","end|while":"(b)","captures":{"1":{"patterns":[…]}}}`
+    /// nested `depth` times around a plain match rule.
+    fn nested_default_captures(depth: usize, closing: &str) -> String {
+        let mut rule = r#"{"match":"c","name":"leaf.fixture"}"#.to_owned();
+        for _ in 0..depth {
+            rule = format!(
+                r#"{{"begin":"(a)","{closing}":"(b)","name":"meta.fixture","captures":{{"1":{{"name":"group.fixture","patterns":[{rule}]}}}}}}"#
+            );
+        }
+        format!(r#"{{"scopeName":"source.fixture","patterns":[{rule}]}}"#)
+    }
+
+    #[test]
+    fn default_captures_compile_once_and_are_shared() {
+        for closing in ["end", "while"] {
+            // Near serde_json's nesting limit; 2^24 copies before sharing.
+            let depth = 24;
+            let grammar =
+                load_dev_grammar_from_str(GrammarId(0), &nested_default_captures(depth, closing))
+                    .unwrap();
+            // One begin rule per level plus the leaf: a copy per capture set
+            // would need 2^depth rules.
+            assert_eq!(grammar.rules.len(), depth + 1, "{closing}");
+            assert_eq!(grammar.patterns.len(), 2 * depth + 1, "{closing}");
+            for rule in &grammar.rules {
+                let (first, second) = match &rule.body {
+                    RuleBody::BeginEnd {
+                        begin_captures,
+                        end_captures,
+                        ..
+                    } => (begin_captures, end_captures),
+                    RuleBody::BeginWhile {
+                        begin_captures,
+                        while_captures,
+                        ..
+                    } => (begin_captures, while_captures),
+                    RuleBody::Match { .. } => continue,
+                    other => panic!("unexpected {other:?}"),
+                };
+                assert!(Arc::ptr_eq(first, second), "{closing}");
+                assert_eq!(first.entries.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_capture_sets_take_precedence_over_the_shared_default() {
+        let grammar = load_dev_grammar_from_str(
+            GrammarId(0),
+            r##"{
+                "scopeName": "source.fixture",
+                "patterns": [{
+                    "begin": "(a)",
+                    "end": "(b)",
+                    "captures": {"1": {"patterns": [{"match": "x", "name": "default.fixture"}]}},
+                    "endCaptures": {"1": {"name": "end.fixture"}}
+                }]
+            }"##,
+        )
+        .unwrap();
+        let RuleRef::Rule(id) = grammar.top_level[0] else {
+            panic!("begin rule");
+        };
+        let RuleBody::BeginEnd {
+            begin_captures,
+            end_captures,
+            ..
+        } = &grammar.rule(id).unwrap().body
+        else {
+            panic!("begin/end body");
+        };
+        assert!(!Arc::ptr_eq(begin_captures, end_captures));
+        assert_eq!(begin_captures.entries[&1].patterns.len(), 1);
+        assert_eq!(
+            end_captures.entries[&1]
+                .name
+                .and_then(|scope| grammar.scope(scope)),
+            Some("end.fixture")
+        );
+        // The default was compiled once, for the begin set only.
+        assert_eq!(grammar.rules.len(), 2);
     }
 
     #[test]

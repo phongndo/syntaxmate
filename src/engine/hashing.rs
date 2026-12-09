@@ -87,3 +87,23 @@ pub(crate) fn fast_map<K, V>() -> FastMap<K, V> {
 pub(crate) fn fast_set<T>() -> FastSet<T> {
     HashSet::with_hasher(BuildHasherDefault::default())
 }
+
+/// Estimated heap bytes of a map's table: one entry and one control byte per
+/// bucket at the table's 7/8 maximum load. Heap data owned by keys and values
+/// is not included.
+pub(crate) fn map_heap_bytes<K, V, S>(map: &HashMap<K, V, S>) -> usize {
+    map.capacity()
+        .saturating_mul(std::mem::size_of::<(K, V)>() + 1)
+        / 7
+        * 8
+}
+
+/// Heap bytes of a vector's buffer, excluding data owned by its elements.
+pub(crate) fn vec_heap_bytes<T>(vec: &Vec<T>) -> usize {
+    vec.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+/// Heap bytes of one `Arc` allocation holding `payload` bytes.
+pub(crate) const fn arc_heap_bytes(payload: usize) -> usize {
+    2 * std::mem::size_of::<usize>() + payload
+}

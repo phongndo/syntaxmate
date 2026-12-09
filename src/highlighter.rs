@@ -129,10 +129,23 @@ impl Theme {
         self.inner.get().resolve(table, stack)
     }
 
+    #[cfg(test)]
     pub(crate) fn resolve_shared_scope_names(&self, scopes: &[Arc<str>]) -> Style {
         self.inner.get().resolve_shared_scope_names(scopes)
     }
+
+    pub(crate) fn resolve_shared_scope_path(
+        &self,
+        scopes: &Arc<crate::types::ScopeStorage>,
+        cursor: &mut crate::theme::SharedStyleCursor,
+    ) -> Style {
+        self.inner.get().resolve_shared_scope_path(scopes, cursor)
+    }
 }
+
+/// Estimated interned-identity bytes above which a tokenizer finishing a
+/// one-shot call is dropped instead of returned to the idle pool.
+const MAX_IDLE_TOKENIZER_IDENTITY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Cache and tokenizer limits for a shared [`Highlighter`].
 #[derive(Debug, Clone, Copy)]
@@ -142,6 +155,11 @@ pub struct HighlighterOptions {
     /// Maximum idle tokenizers per retained language; defaults to 2.
     /// Zero disables replay reuse. Active calls and sessions are caller-owned
     /// and may temporarily exceed this limit.
+    ///
+    /// A tokenizer keeps every distinct state and scope stack it has seen.
+    /// When a call ends with that interned data estimated above 16 MiB, the
+    /// tokenizer is dropped instead of pooled, and a later call starts a fresh
+    /// one from the retained preparation.
     pub idle_tokenizers_per_language: usize,
     /// Per-tokenizer limits. Defaults to 1,024 cached lines and otherwise
     /// [`TokenizerOptions::default`]. Zero line entries disables replay caching.
@@ -168,6 +186,9 @@ impl Default for HighlighterOptions {
 /// mutable tokenizers. Sessions share preparation but own their continuation.
 /// See [`HighlighterOptions`] for retention limits. Limits count entries, not
 /// bytes: grammar size, line length and scope diversity also affect memory.
+/// One exception is byte-based: an idle tokenizer whose interned states and
+/// scope stacks are estimated above 16 MiB is dropped rather than pooled, so
+/// many distinct documents cannot grow a shared highlighter without bound.
 #[derive(Debug, Clone)]
 pub struct Highlighter {
     inner: Arc<HighlighterInner>,
@@ -178,6 +199,8 @@ struct HighlighterInner {
     catalog: Catalog,
     options: HighlighterOptions,
     cache: Mutex<VecDeque<CachedLanguage>>,
+    /// [`MAX_IDLE_TOKENIZER_IDENTITY_BYTES`] outside tests.
+    max_idle_identity_bytes: usize,
 }
 
 #[derive(Debug)]
@@ -200,6 +223,7 @@ impl Highlighter {
                 catalog: catalog.clone(),
                 options,
                 cache: Mutex::new(VecDeque::new()),
+                max_idle_identity_bytes: MAX_IDLE_TOKENIZER_IDENTITY_BYTES,
             }),
         }
     }
@@ -284,14 +308,19 @@ impl Highlighter {
         let mut tokenizer =
             tokenizer.unwrap_or_else(|| prepared.tokenizer(self.inner.options.tokenizer));
         let result = operation(&mut tokenizer);
+        // Interned identities are never trimmed, so a tokenizer that has seen
+        // too much distinct input is retired instead of pooled. Pooled calls
+        // hand out no state or checkpoint that could refer to them.
+        let reusable = tokenizer.retained_identity_bytes() <= self.inner.max_idle_identity_bytes;
         let mut cache = self
             .inner
             .cache
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(entry) = cache
-            .iter_mut()
-            .find(|entry| Arc::ptr_eq(&entry.prepared, &prepared))
+        if reusable
+            && let Some(entry) = cache
+                .iter_mut()
+                .find(|entry| Arc::ptr_eq(&entry.prepared, &prepared))
             && entry.idle.len() < self.inner.options.idle_tokenizers_per_language
         {
             entry.idle.push(tokenizer);
@@ -491,16 +520,23 @@ const MAX_INCREMENTAL_STYLE_CACHE_ENTRIES: usize = 8_192;
 #[derive(Debug, Default)]
 struct IncrementalStyleCache {
     styles: Vec<Option<Style>>,
+    /// Resumes cache misses from the previous miss's common prefix.
+    cursor: crate::theme::SharedStyleCursor,
 }
 
 impl IncrementalStyleCache {
-    fn resolve(&mut self, stack: EngineScopeStackId, scopes: &[Arc<str>], theme: &Theme) -> Style {
+    fn resolve(
+        &mut self,
+        stack: EngineScopeStackId,
+        scopes: &Arc<crate::types::ScopeStorage>,
+        theme: &Theme,
+    ) -> Style {
         let index = stack.0 as usize;
         if let Some(style) = self.styles.get(index).copied().flatten() {
             return style;
         }
 
-        let style = theme.resolve_shared_scope_names(scopes);
+        let style = theme.resolve_shared_scope_path(scopes, &mut self.cursor);
         if index < MAX_INCREMENTAL_STYLE_CACHE_ENTRIES {
             if self.styles.len() <= index {
                 self.styles.resize(index + 1, None);
@@ -587,7 +623,7 @@ fn incremental_span(
     let end = range.end.min(line.len());
     (start < end && line.is_char_boundary(start) && line.is_char_boundary(end)).then(|| {
         HighlightedToken {
-            style: style_cache.resolve(stack, scopes.shared_names(), theme),
+            style: style_cache.resolve(stack, &scopes, theme),
             token: Token {
                 range: start..end,
                 scopes: TokenScopes {
@@ -671,6 +707,9 @@ impl HighlightSession {
     ///
     /// Tokenizer and resolved-style caches are retained, making this suitable
     /// for replaying a document after edits without rebuilding the session.
+    /// Interned states and scope stacks are kept too, since scope-stack keys
+    /// stay comparable across a reset; their memory grows with the variety of
+    /// input the session has seen. Start a new session to release it.
     pub fn reset(&mut self) {
         self.state = self.tokenizer.initial_state();
     }
@@ -785,8 +824,11 @@ mod incremental_style_cache_tests {
     #[test]
     fn incremental_style_cache_is_exact_and_hard_bounded() {
         let theme = test_theme();
-        let scopes = [Arc::<str>::from("source.test"), Arc::from("keyword.test")];
-        let expected = theme.resolve_shared_scope_names(&scopes);
+        let names = [Arc::<str>::from("source.test"), Arc::from("keyword.test")];
+        let expected = theme.resolve_shared_scope_names(&names);
+        let scopes = Arc::new(crate::types::ScopeStorage::Shared(
+            crate::types::SharedScopePath::new(None, names.into()),
+        ));
         let mut cache = IncrementalStyleCache::default();
 
         assert_eq!(
@@ -895,6 +937,110 @@ mod cache_tests {
             })
             .unwrap();
         assert_eq!(highlighter.inner.cache.lock().unwrap()[0].idle.len(), 1);
+    }
+
+    /// A JSON document whose 24 nested containers follow the bits of `seed`,
+    /// so each seed interns states and scope stacks no other seed has.
+    fn distinct_nested_json(seed: u32) -> String {
+        let mut source = String::new();
+        for level in 0..24 {
+            source.push_str(if seed >> level & 1 == 0 {
+                "[\n"
+            } else {
+                "{\"k\":\n"
+            });
+        }
+        source
+    }
+
+    fn idle_identity_bytes(highlighter: &Highlighter) -> Vec<usize> {
+        highlighter.inner.cache.lock().unwrap()[0]
+            .idle
+            .iter()
+            .map(Tokenizer::retained_identity_bytes)
+            .collect()
+    }
+
+    #[test]
+    fn tokenizers_over_the_identity_limit_are_not_pooled() {
+        const LIMIT: usize = 512 * 1024;
+        let mut highlighter = Highlighter::bundled().unwrap();
+        Arc::get_mut(&mut highlighter.inner)
+            .unwrap()
+            .max_idle_identity_bytes = LIMIT;
+        let _ = highlighter.tokenize("json", "{}").unwrap();
+        let fresh = idle_identity_bytes(&highlighter);
+        assert_eq!(fresh.len(), 1);
+        assert!(fresh[0] < LIMIT / 4);
+
+        let mut previous = fresh[0];
+        let retired_at = (0..200).find(|seed| {
+            let _ = highlighter
+                .tokenize("json", &distinct_nested_json(*seed))
+                .unwrap();
+            match idle_identity_bytes(&highlighter).as_slice() {
+                [] => true,
+                // Distinct input grows the pooled tokenizer up to the limit.
+                [bytes] => {
+                    assert!(*bytes > previous && *bytes <= LIMIT);
+                    previous = *bytes;
+                    false
+                }
+                _ => unreachable!("one call at a time keeps one idle tokenizer"),
+            }
+        });
+        assert!(retired_at.is_some_and(|seed| seed > 0));
+
+        // The next call starts a fresh tokenizer and pools it again.
+        let _ = highlighter.tokenize("json", "{}").unwrap();
+        assert_eq!(idle_identity_bytes(&highlighter), fresh);
+    }
+
+    #[test]
+    fn repeating_a_document_does_not_grow_the_identity_estimate() {
+        let highlighter = Highlighter::bundled().unwrap();
+        let source = distinct_nested_json(7);
+        let _ = highlighter.tokenize("json", &source).unwrap();
+        let _ = highlighter.tokenize("json", &source).unwrap();
+        let settled = idle_identity_bytes(&highlighter);
+        for _ in 0..8 {
+            // Each result is dropped, so its scope table is rebuilt next time.
+            let _ = highlighter.tokenize("json", &source).unwrap();
+            #[cfg(all(feature = "bundled-themes", feature = "html"))]
+            let _ = highlighter
+                .highlight_html("json", &source, "github-dark")
+                .unwrap();
+        }
+        assert_eq!(settled.len(), 1);
+        assert_eq!(idle_identity_bytes(&highlighter), settled);
+    }
+
+    #[test]
+    fn ordinary_documents_keep_their_pooled_tokenizer() {
+        let highlighter = Highlighter::bundled().unwrap();
+        for (language, source) in [
+            (
+                "rust",
+                include_str!("../tests/fixtures/textmate/rust/stress.rs"),
+            ),
+            (
+                "cpp",
+                include_str!("../tests/fixtures/textmate/cpp/stress.cpp"),
+            ),
+            (
+                "html",
+                include_str!("../tests/fixtures/textmate/html/stress.html"),
+            ),
+        ] {
+            let _ = highlighter.tokenize(language, source).unwrap();
+            let cache = highlighter.inner.cache.lock().unwrap();
+            let entry = cache.iter().find(|entry| entry.id == language).unwrap();
+            assert_eq!(entry.idle.len(), 1, "{language}");
+            assert!(
+                entry.idle[0].retained_identity_bytes() < MAX_IDLE_TOKENIZER_IDENTITY_BYTES / 8,
+                "{language}"
+            );
+        }
     }
 
     #[test]

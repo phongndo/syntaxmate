@@ -1,10 +1,25 @@
-use std::{fmt, sync::Arc};
+use std::{
+    fmt::{self, Write as _},
+    sync::Arc,
+};
+
+/// Names with more characters than this get no suggestion. Every bundled
+/// language and theme name is under 40 characters.
+const MAX_SUGGESTED_FOR_CHARS: usize = 256;
+
+/// Display echoes at most this many characters of the requested name, half
+/// from its start and half from its end, so a long path keeps its file name.
+const MAX_DISPLAYED_NAME_CHARS: usize = 64;
 
 /// A language or theme name that is not in the catalog.
 ///
 /// Dereferences to the requested name and compares equal to it. When a known
 /// name is within a small edit distance, [`Self::suggestion`] returns it and
-/// the error message asks "did you mean".
+/// the error message asks "did you mean". Names longer than 256 characters get
+/// no suggestion. `Display` shows at most 64 characters of the name: a longer
+/// name keeps its first and last 32, joined by `…`. It also escapes control and
+/// bidirectional formatting characters as `\u{…}`. [`Self::name`] returns the
+/// name unchanged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnknownName(Box<UnknownNameInner>);
 
@@ -17,23 +32,9 @@ struct UnknownNameInner {
 impl UnknownName {
     /// Records `name` and the closest of `known`, ignoring ASCII case.
     pub(crate) fn new<'a>(name: &str, known: impl IntoIterator<Item = &'a str>) -> Self {
-        let lowered = name.trim().to_ascii_lowercase();
-        let length = lowered.chars().count();
-        // Allow one edit per three characters, and at least one. Among equally
-        // close names, prefer the one closest in length (`rsut` -> `rust`).
-        let limit = (length / 3).max(1);
-        let suggestion = known
-            .into_iter()
-            .filter_map(|candidate| {
-                let distance = edit_distance(&lowered, &candidate.to_ascii_lowercase());
-                let skew = length.abs_diff(candidate.chars().count());
-                (distance <= limit).then_some(((distance, skew), candidate))
-            })
-            .min_by_key(|(rank, _)| *rank)
-            .map(|(_, candidate)| candidate.to_owned());
         Self(Box::new(UnknownNameInner {
             name: name.to_owned(),
-            suggestion,
+            suggestion: closest_name(name.trim(), known).map(str::to_owned),
         }))
     }
 
@@ -98,33 +99,114 @@ impl PartialEq<String> for UnknownName {
 
 impl fmt::Display for UnknownName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0.name)
+        let name = &self.0.name;
+        if name.chars().nth(MAX_DISPLAYED_NAME_CHARS).is_none() {
+            return write_escaped(f, name);
+        }
+        let head = MAX_DISPLAYED_NAME_CHARS / 2;
+        let tail = MAX_DISPLAYED_NAME_CHARS - head;
+        let head_end = name.char_indices().nth(head).map_or(name.len(), |(i, _)| i);
+        let tail_start = name.char_indices().nth_back(tail - 1).map_or(0, |(i, _)| i);
+        write_escaped(f, &name[..head_end])?;
+        f.write_str("…")?;
+        write_escaped(f, &name[tail_start..])
     }
 }
 
-/// Optimal string alignment distance: insertions, deletions, substitutions,
-/// and adjacent transpositions each cost one.
-fn edit_distance(a: &str, b: &str) -> usize {
-    let a = a.chars().collect::<Vec<_>>();
-    let b = b.chars().collect::<Vec<_>>();
-    let mut previous2 = vec![0; b.len() + 1];
-    let mut previous = (0..=b.len()).collect::<Vec<_>>();
-    let mut current = vec![0; b.len() + 1];
-    for i in 1..=a.len() {
-        current[0] = i;
-        for j in 1..=b.len() {
-            let cost = usize::from(a[i - 1] != b[j - 1]);
-            current[j] = (previous[j] + 1)
-                .min(current[j - 1] + 1)
-                .min(previous[j - 1] + cost);
-            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                current[j] = current[j].min(previous2[j - 2] + 1);
-            }
+/// Writes `text` with control and bidirectional formatting characters escaped,
+/// so an untrusted name cannot drive a terminal or reorder the message.
+fn write_escaped(f: &mut fmt::Formatter<'_>, text: &str) -> fmt::Result {
+    for character in text.chars() {
+        let hidden = character.is_control()
+            || matches!(
+                character,
+                '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            );
+        if hidden {
+            write!(f, "{}", character.escape_unicode())?;
+        } else {
+            f.write_char(character)?;
         }
-        std::mem::swap(&mut previous2, &mut previous);
-        std::mem::swap(&mut previous, &mut current);
     }
-    previous[b.len()]
+    Ok(())
+}
+
+/// The closest of `known` to `name`, ignoring ASCII case.
+///
+/// Allows one edit per three characters, and at least one. Among equally close
+/// names, prefers the one closest in length (`rsut` -> `rust`), then the first.
+fn closest_name<'a>(name: &str, known: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    // Checked before collecting, so a huge name costs a bounded scan.
+    if name.chars().nth(MAX_SUGGESTED_FOR_CHARS).is_some() {
+        return None;
+    }
+    let name = name
+        .chars()
+        .map(|character| character.to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    let length = name.len();
+    let limit = (length / 3).max(1);
+    let mut distance = EditDistance::default();
+    let mut closest: Option<((usize, usize), &str)> = None;
+    for candidate in known {
+        let skew = length.abs_diff(candidate.chars().count());
+        // The edit distance is never less than the length difference.
+        if skew > limit {
+            continue;
+        }
+        let rank = (distance.between(&name, candidate), skew);
+        if rank.0 <= limit && closest.is_none_or(|(best, _)| rank < best) {
+            closest = Some((rank, candidate));
+        }
+    }
+    closest.map(|(_, candidate)| candidate)
+}
+
+/// Buffers reused across [`EditDistance::between`] calls.
+#[derive(Default)]
+struct EditDistance {
+    candidate: Vec<char>,
+    previous2: Vec<usize>,
+    previous: Vec<usize>,
+    current: Vec<usize>,
+}
+
+impl EditDistance {
+    /// Optimal string alignment distance from `a` to `b` with `b` lowercased
+    /// (ASCII only): insertions, deletions, substitutions, and adjacent
+    /// transpositions each cost one.
+    fn between(&mut self, a: &[char], b: &str) -> usize {
+        let Self {
+            candidate,
+            previous2,
+            previous,
+            current,
+        } = self;
+        candidate.clear();
+        candidate.extend(b.chars().map(|character| character.to_ascii_lowercase()));
+        let b = &candidate[..];
+        previous2.clear();
+        previous2.resize(b.len() + 1, 0);
+        previous.clear();
+        previous.extend(0..=b.len());
+        current.clear();
+        current.resize(b.len() + 1, 0);
+        for i in 1..=a.len() {
+            current[0] = i;
+            for j in 1..=b.len() {
+                let cost = usize::from(a[i - 1] != b[j - 1]);
+                current[j] = (previous[j] + 1)
+                    .min(current[j - 1] + 1)
+                    .min(previous[j - 1] + cost);
+                if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                    current[j] = current[j].min(previous2[j - 2] + 1);
+                }
+            }
+            std::mem::swap(previous2, previous);
+            std::mem::swap(previous, current);
+        }
+        previous[b.len()]
+    }
 }
 
 /// Error returned by a fallible Syntaxmate operation.

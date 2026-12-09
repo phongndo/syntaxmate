@@ -13,7 +13,46 @@ use super::case_fold::CaseVariants;
 use super::{AnchorContext, MatchResult, Matcher, is_unicode_word_char};
 
 pub(crate) const DEFAULT_STEP_BUDGET: usize = 100_000;
+/// Capture slots one step of line or call work may copy, clear, or
+/// compare. The evaluator's work on a capture vector (copying, comparing,
+/// and dropping it) takes time in proportion to its slots, about 2.4 ns
+/// each, so each copy counts a step per this many slots in what a search
+/// charges the line and call budgets (see [`StepBudget::charge_captures`]).
+/// Their steps then bound time whatever a pattern's group count.
+pub(crate) const CAPTURE_SLOTS_PER_STEP: usize = 8;
+/// Capture slots one step of a search's own cap ([`DEFAULT_STEP_BUDGET`])
+/// may copy. That cap decides when a pattern's search gives up, so copies
+/// count against it at this lower rate, which leaves every scanner
+/// execution recorded from the bundled grammars' fixtures (see
+/// `tools/regex-execution-parity.mjs`) ending as it did before copies were
+/// charged. All but 166 of the grammars' 35,616 patterns have fewer slots
+/// (at most 913). The rate also bounds the captures one search can hold:
+/// about its cap times this many slots.
+pub(crate) const CAPTURE_SLOTS_PER_SEARCH_STEP: usize = 64;
+/// Line and call steps a search may use per step of its own cap, capture
+/// copies counted at [`CAPTURE_SLOTS_PER_STEP`] (see [`StepBudget::used`]).
+const SEARCH_WORK_PER_STEP: usize = CAPTURE_SLOTS_PER_SEARCH_STEP / CAPTURE_SLOTS_PER_STEP;
+/// Cap on a state list whose states may share a position: those of patterns
+/// that read captures (backreferences, conditionals), whose states differ
+/// by more than their position. Other lists keep one state per position,
+/// at most `line.len() + 1`. Position-only lists, 8 B a state, are never
+/// cut; every list or work stack whose states carry captures also keeps
+/// at most [`CAPTURE_LIST_SLOTS`] capture slots (see [`capture_list_limit`]).
+/// A cut list keeps its most preferred states, and nothing ranked after
+/// the cut is evaluated (see [`StepBudget::truncated`]), so a match found
+/// anyway is the one an uncut search finds; a miss is reported as the
+/// budget exceeded.
 const STATE_LIMIT: usize = 2048;
+/// Capture slots, 24 B each, that one list or work stack of
+/// capture-carrying states may hold: 3 MiB, so that a state list's memory
+/// does not grow with a pattern's group count. Patterns with up to 16 slots
+/// keep a state for every position of a line under 8 KiB.
+const CAPTURE_LIST_SLOTS: usize = 1 << 17;
+/// States a capture-carrying list keeps however many slots each has.
+const MIN_CAPTURE_LIST_STATES: usize = 8;
+/// Lists up to this long find a duplicate position by scanning; longer
+/// ones switch to a bitmap over the line's positions.
+const DEDUP_SCAN_LIMIT: usize = 16;
 // Most branching expressions stay below this empirically measured fanout;
 // reserving it on the first split avoids repeated growth in hot alternations.
 const INITIAL_FANOUT_CAPACITY: usize = 16;
@@ -24,10 +63,50 @@ pub struct StepBudget {
     remaining: usize,
     /// Nested subroutine calls in the recursive evaluator.
     call_depth: u32,
+    /// Active frames of the recursive evaluator.
+    eval_depth: u32,
+    /// Stack address of the outermost active evaluator frame.
+    eval_stack_base: usize,
+    /// The recursive evaluator dropped states from a list or work stack
+    /// since this was last cleared. Every list it returns holds the most
+    /// preferred states of the list an uncut search returns: once a list is
+    /// cut, each loop that builds one from several evaluations (an
+    /// alternation's branches, a sequence's states, a repeat's work stack)
+    /// stops after the evaluation that cut, since what follows ranks below
+    /// the dropped states. A match found despite a cut is therefore exact;
+    /// a miss may not be (see [`Self::exact_miss`]).
+    truncated: bool,
+    /// Steps of capture copies that [`Self::used`] counts beyond those
+    /// charged against `remaining` (see [`Self::charge_captures`]).
+    surcharge: usize,
 }
 
 /// Subroutine nesting limit, matching the bytecode VM's call stack.
 const MAX_SUBROUTINE_DEPTH: u32 = 128;
+
+/// Stack the recursive evaluators may use below their outermost frame.
+/// Parsing bounds a pattern's own nesting, but subroutine calls re-enter
+/// groups, so evaluation depth is the AST height times the call depth. An
+/// attempt that would recurse further reports [`BudgetExceeded`] instead of
+/// overflowing the stack.
+///
+/// The limit is in bytes rather than frames because frame sizes differ by
+/// an order of magnitude between optimized and unoptimized builds (up to
+/// about 4 KiB per level unoptimized). It leaves a quarter MiB of a 2 MiB
+/// thread to the tokenizer and the evaluator's leaf calls, and still fits
+/// 100 levels of recursive bracket matching in an unoptimized build.
+#[cfg(not(target_family = "wasm"))]
+const MAX_EVAL_STACK_BYTES: usize = 1792 * 1024;
+/// WebAssembly modules get a 1 MiB shadow stack by default.
+#[cfg(target_family = "wasm")]
+const MAX_EVAL_STACK_BYTES: usize = 512 * 1024;
+
+/// Approximate stack pointer: the address of a local in the caller's frame.
+#[inline(always)]
+fn stack_address() -> usize {
+    let marker = 0u8;
+    std::ptr::from_ref(std::hint::black_box(&marker)).addr()
+}
 
 impl StepBudget {
     pub fn new(steps: usize) -> Self {
@@ -35,7 +114,63 @@ impl StepBudget {
             limit: steps,
             remaining: steps,
             call_depth: 0,
+            eval_depth: 0,
+            eval_stack_base: 0,
+            truncated: false,
+            surcharge: 0,
         }
+    }
+
+    /// Runs `eval` with the truncation flag cleared. Fails when `eval` lost
+    /// states and `missed` holds for its result: such a miss may be a
+    /// dropped match. Truncation stays recorded for the caller, whose own
+    /// list may then be cut short too.
+    fn exact_miss<T>(
+        &mut self,
+        eval: impl FnOnce(&mut Self) -> Result<T, BudgetExceeded>,
+        missed: impl FnOnce(&T) -> bool,
+    ) -> Result<T, BudgetExceeded> {
+        let outer = std::mem::take(&mut self.truncated);
+        let result = eval(self)?;
+        if self.truncated && missed(&result) {
+            return Err(BudgetExceeded);
+        }
+        self.truncated |= outer;
+        Ok(result)
+    }
+
+    /// Enters one recursive evaluator frame; pair with [`Self::leave`].
+    #[inline]
+    fn enter(&mut self) -> Result<(), BudgetExceeded> {
+        let here = stack_address();
+        if self.eval_depth == 0 {
+            self.eval_stack_base = here;
+        } else if self.eval_stack_base.abs_diff(here) > MAX_EVAL_STACK_BYTES {
+            return Err(BudgetExceeded);
+        }
+        self.eval_depth += 1;
+        Ok(())
+    }
+
+    #[inline]
+    fn leave(&mut self) {
+        self.eval_depth -= 1;
+    }
+
+    /// A budget for one attempt inside a larger search: at most `cap`
+    /// steps, and never more than this budget still has. Charge the attempt
+    /// back with [`Self::absorb`].
+    pub(crate) fn attempt(&self, cap: usize) -> Self {
+        Self::new(cap.min(self.remaining))
+    }
+
+    /// Charges the steps an [`Self::attempt`] budget used.
+    pub(crate) fn absorb(&mut self, attempt: &Self) {
+        self.remaining = self.remaining.saturating_sub(attempt.used());
+    }
+
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.remaining == 0
     }
 
     pub fn step(&mut self) -> Result<(), BudgetExceeded> {
@@ -43,6 +178,32 @@ impl StepBudget {
             return Err(BudgetExceeded);
         }
         self.remaining -= 1;
+        Ok(())
+    }
+
+    /// Charges copying, clearing, or comparing one capture vector of
+    /// `slots` slots, on top of the step that does it: a step per
+    /// [`CAPTURE_SLOTS_PER_SEARCH_STEP`] slots against this budget, and a
+    /// step per [`CAPTURE_SLOTS_PER_STEP`] in [`Self::used`], which is what
+    /// the line and call budgets are charged. The search also fails once it
+    /// has used [`SEARCH_WORK_PER_STEP`] times its budget.
+    #[inline]
+    pub(crate) fn charge_captures(&mut self, slots: usize) -> Result<(), BudgetExceeded> {
+        self.charge_capture_copies(1, slots)
+    }
+
+    /// Charges `copies` copies of a capture vector of `slots` slots (see
+    /// [`Self::charge_captures`]).
+    #[inline]
+    fn charge_capture_copies(&mut self, copies: usize, slots: usize) -> Result<(), BudgetExceeded> {
+        let search = copies.saturating_mul(slots / CAPTURE_SLOTS_PER_SEARCH_STEP);
+        let work = copies.saturating_mul(slots / CAPTURE_SLOTS_PER_STEP);
+        self.charge(search)?;
+        self.surcharge = self.surcharge.saturating_add(work - search);
+        if self.used() > self.limit.saturating_mul(SEARCH_WORK_PER_STEP) {
+            self.remaining = 0;
+            return Err(BudgetExceeded);
+        }
         Ok(())
     }
 
@@ -56,8 +217,10 @@ impl StepBudget {
         Ok(())
     }
 
+    /// Steps used, capture copies counted at [`CAPTURE_SLOTS_PER_STEP`]:
+    /// what a line or call budget is charged for this one.
     pub fn used(&self) -> usize {
-        self.limit - self.remaining
+        (self.limit - self.remaining).saturating_add(self.surcharge)
     }
 
     pub fn remaining(&self) -> usize {
@@ -313,6 +476,70 @@ enum VmStates {
     Empty,
     One(VmState),
     Many(Vec<VmState>),
+}
+
+/// The positions already in one state list, so that a later state at a
+/// listed position can be dropped.
+///
+/// The recursive evaluators list every way a node can end, best first.
+/// Where matching never reads captures, what can follow a state depends on
+/// its position alone, so a later state at the same position can only
+/// repeat matches of the earlier one, which ranks first. Dropping it keeps
+/// the result exact and the list within `line.len() + 1` states.
+#[derive(Default)]
+struct PositionFilter {
+    /// One bit per line position, allocated once the list outgrows
+    /// [`DEDUP_SCAN_LIMIT`].
+    bits: Vec<u64>,
+}
+
+impl PositionFilter {
+    /// Whether `position` is not among `listed`, the `count` positions the
+    /// list holds; records it when it is new.
+    fn admit(
+        &mut self,
+        position: usize,
+        listed: impl Iterator<Item = usize>,
+        count: usize,
+        line: &str,
+    ) -> bool {
+        if self.bits.is_empty() {
+            let mut listed = listed;
+            if count < DEDUP_SCAN_LIMIT {
+                return !listed.any(|seen| seen == position);
+            }
+            self.bits = vec![0; line.len() / 64 + 1];
+            for seen in listed {
+                self.bits[seen / 64] |= 1 << (seen % 64);
+            }
+        }
+        let (word, bit) = (position / 64, 1u64 << (position % 64));
+        let new = self.bits[word] & bit == 0;
+        self.bits[word] |= bit;
+        new
+    }
+
+    /// Whether `position` is among `listed` (see [`Self::admit`]).
+    fn contains(&self, position: usize, mut listed: impl Iterator<Item = usize>) -> bool {
+        if self.bits.is_empty() {
+            listed.any(|seen| seen == position)
+        } else {
+            self.bits[position / 64] & (1 << (position % 64)) != 0
+        }
+    }
+}
+
+/// Whether a pattern's matching reads capture state, so that states at one
+/// position can still differ in what they match next.
+fn reads_captures(parsed: &ParsedRegex) -> bool {
+    parsed.features.backreference || parsed.features.conditional
+}
+
+/// The most states a list or work stack of capture-carrying states with
+/// `slots` capture slots each keeps: [`CAPTURE_LIST_SLOTS`] slots' worth,
+/// and never fewer than [`MIN_CAPTURE_LIST_STATES`].
+fn capture_list_limit(slots: usize) -> usize {
+    (CAPTURE_LIST_SLOTS / slots.max(1)).max(MIN_CAPTURE_LIST_STATES)
 }
 
 /// Capture-free state set used by selection when captures cannot affect the
@@ -788,13 +1015,17 @@ impl FallbackMatcher {
         ctx: AnchorContext,
         scratch: &mut BytecodeScratch,
     ) -> Result<FallbackReport, FallbackError> {
-        self.try_find_at_for_selection(line, start, ctx, scratch, false)
+        let mut shared = StepBudget::new(self.budget);
+        self.try_find_at_for_selection(line, start, ctx, scratch, false, &mut shared)
     }
 
     /// The candidate dispatcher can prove the UTF-8 boundary, start-byte
     /// membership, and required-literal viability before entering the VM.
     /// Completed shared captures travel with the winner; other patterns still
     /// leave capture extraction to the tokenizer's replay path.
+    ///
+    /// The attempt runs on at most this matcher's per-attempt budget and never
+    /// more than `shared` has left; its steps are charged to `shared`.
     pub(crate) fn try_find_at_for_selection(
         &self,
         line: &str,
@@ -802,6 +1033,7 @@ impl FallbackMatcher {
         ctx: AnchorContext,
         scratch: &mut BytecodeScratch,
         prevalidated: bool,
+        shared: &mut StepBudget,
     ) -> Result<FallbackReport, FallbackError> {
         // Resolve the selection layout only after the cheap per-start
         // rejections: deciding it may compile bytecode, which is wasted for a
@@ -813,6 +1045,7 @@ impl FallbackMatcher {
             CaptureCount::Selection,
             Some(scratch),
             prevalidated,
+            Some(shared),
         )
     }
 
@@ -844,9 +1077,11 @@ impl FallbackMatcher {
             CaptureCount::Exact(self.parsed.capture_count as usize + 1),
             None,
             false,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_find_at_with_capture_count_and_scratch(
         &self,
         line: &str,
@@ -855,6 +1090,7 @@ impl FallbackMatcher {
         capture_count: CaptureCount,
         scratch: Option<&mut BytecodeScratch>,
         prevalidated: bool,
+        shared: Option<&mut StepBudget>,
     ) -> Result<FallbackReport, FallbackError> {
         if !prevalidated && !line.is_char_boundary(start) {
             return Err(FallbackError::InvalidStart { from: start });
@@ -907,7 +1143,10 @@ impl FallbackMatcher {
                 steps: 0,
             });
         }
-        let mut budget = StepBudget::new(self.budget);
+        let mut budget = match shared.as_deref() {
+            Some(shared) => shared.attempt(self.budget),
+            None => StepBudget::new(self.budget),
+        };
         let mut local_scratch;
         let scratch = match scratch {
             Some(scratch) => scratch,
@@ -916,15 +1155,35 @@ impl FallbackMatcher {
                 &mut local_scratch
             }
         };
+        let result = self.attempt_at(line, start, ctx, capture_count, scratch, &mut budget);
+        if let Some(shared) = shared {
+            shared.absorb(&budget);
+        }
+        Ok(FallbackReport {
+            result: result?,
+            steps: budget.used(),
+        })
+    }
+
+    /// One budgeted attempt at `start`, after the cheap rejections.
+    fn attempt_at(
+        &self,
+        line: &str,
+        start: usize,
+        ctx: AnchorContext,
+        capture_count: usize,
+        scratch: &mut BytecodeScratch,
+        budget: &mut StepBudget,
+    ) -> Result<Option<MatchResult>, FallbackError> {
         let result = if capture_count == 0
             && let Some(program) = self.active_bytecode()
         {
             let end = match position_engine_mode() {
                 PositionEngineMode::Recursive => {
-                    recursive_position_end(&self.parsed, line, start, ctx, &mut budget)?
+                    recursive_position_end(&self.parsed, line, start, ctx, budget)?
                 }
                 PositionEngineMode::Candidate => program
-                    .execute(line, start, ctx, &mut budget, scratch)
+                    .execute(line, start, ctx, budget, scratch)
                     .map_err(|_| FallbackError::BudgetExceeded {
                         steps: budget.used(),
                     })?,
@@ -932,8 +1191,7 @@ impl FallbackMatcher {
                     let mut candidate_budget = StepBudget::new(self.budget);
                     let candidate =
                         program.execute(line, start, ctx, &mut candidate_budget, scratch);
-                    let recursive =
-                        recursive_position_end(&self.parsed, line, start, ctx, &mut budget)?;
+                    let recursive = recursive_position_end(&self.parsed, line, start, ctx, budget)?;
                     if candidate.as_ref().ok().copied() != Some(recursive) {
                         eprintln!(
                             "SYNTAXMATE_VM_MISMATCH pattern={:?} start={} recursive={:?} candidate={:?}",
@@ -943,43 +1201,49 @@ impl FallbackMatcher {
                     recursive
                 }
             };
-            end.map(|end| {
-                // The successful program still owns scratch's capture slots.
-                // Copy them now, before another candidate/search can reuse the
-                // scratch, instead of executing this same program again.
-                let captures = if capture_engine_mode() == PositionEngineMode::Candidate
-                    && self
-                        .bytecode
-                        .get()
-                        .and_then(Option::as_ref)
-                        .is_some_and(|selection| selection.shares_captures)
-                {
-                    let mut captures = vec![None; self.parsed.capture_count as usize + 1];
-                    program.copy_capture_slots_into(start, end, scratch, &mut captures);
-                    captures
-                } else {
-                    Vec::new()
-                };
-                MatchResult {
-                    start,
-                    end,
-                    captures,
+            match end {
+                None => None,
+                Some(end) => {
+                    // The successful program still owns scratch's capture slots.
+                    // Copy them now, before another candidate/search can reuse the
+                    // scratch, instead of executing this same program again.
+                    let captures = if capture_engine_mode() == PositionEngineMode::Candidate
+                        && self
+                            .bytecode
+                            .get()
+                            .and_then(Option::as_ref)
+                            .is_some_and(|selection| selection.shares_captures)
+                    {
+                        let slots = self.parsed.capture_count as usize + 1;
+                        budget.charge_captures(slots).map_err(|_| {
+                            FallbackError::BudgetExceeded {
+                                steps: budget.used(),
+                            }
+                        })?;
+                        let mut captures = vec![None; slots];
+                        program.copy_capture_slots_into(start, end, scratch, &mut captures);
+                        captures
+                    } else {
+                        Vec::new()
+                    };
+                    Some(MatchResult {
+                        start,
+                        end,
+                        captures,
+                    })
                 }
-            })
+            }
         } else {
             self.try_match_at_start_with_capture_count(
                 line,
                 start,
                 ctx,
-                &mut budget,
+                budget,
                 capture_count,
                 scratch,
             )?
         };
-        Ok(FallbackReport {
-            result,
-            steps: budget.used(),
-        })
+        Ok(result)
     }
 
     fn start_positions<'a>(
@@ -1059,23 +1323,34 @@ impl FallbackMatcher {
                 captures: Vec::new(),
             }));
         }
+        budget
+            .charge_captures(capture_count)
+            .map_err(|_| FallbackError::BudgetExceeded {
+                steps: budget.used(),
+            })?;
         let captures = vec![None; capture_count];
         let state = VmState {
             pos: start,
             captures,
         };
-        let matches = match_node(
-            &self.parsed.ast,
-            line,
-            state,
-            ctx,
-            self.parsed.flags,
-            budget,
-            &self.parsed,
-        )
-        .map_err(|_| FallbackError::BudgetExceeded {
-            steps: budget.used(),
-        })?;
+        let matches = budget
+            .exact_miss(
+                |budget| {
+                    match_node(
+                        &self.parsed.ast,
+                        line,
+                        state,
+                        ctx,
+                        self.parsed.flags,
+                        budget,
+                        &self.parsed,
+                    )
+                },
+                |states: &VmStates| states.is_empty(),
+            )
+            .map_err(|_| FallbackError::BudgetExceeded {
+                steps: budget.used(),
+            })?;
         Ok(matches.into_first().map(|mut matched| {
             if let Some(whole) = matched.captures.get_mut(0) {
                 *whole = Some(start..matched.pos);
@@ -1343,59 +1618,152 @@ fn match_position_node(
     budget: &mut StepBudget,
 ) -> Result<PositionStates, BudgetExceeded> {
     budget.step()?;
+    budget.enter()?;
+    let states = match_position_node_inner(ast, line, position, ctx, flags, budget);
+    budget.leave();
+    states
+}
+
+/// The first end of `ast` at `position` in preference order: the first of
+/// [`match_position_node`]'s ends, found without listing the others where
+/// a concatenation's last node or an alternation allows. A whole pattern
+/// and a lookahead need no more than this.
+fn match_position_first(
+    ast: &Ast,
+    line: &str,
+    position: usize,
+    ctx: AnchorContext,
+    flags: RegexFlags,
+    budget: &mut StepBudget,
+) -> Result<Option<usize>, BudgetExceeded> {
+    budget.step()?;
+    budget.enter()?;
+    let first = match_position_first_inner(ast, line, position, ctx, flags, budget);
+    budget.leave();
+    first
+}
+
+fn match_position_first_inner(
+    ast: &Ast,
+    line: &str,
+    position: usize,
+    ctx: AnchorContext,
+    flags: RegexFlags,
+    budget: &mut StepBudget,
+) -> Result<Option<usize>, BudgetExceeded> {
     match ast {
-        Ast::Empty => Ok(PositionStates::one(position)),
-        Ast::Literal(literal) => {
-            let end = match_literal_end(line, position, literal, flags);
-            Ok(if let Some(end) = end {
-                PositionStates::one(end)
-            } else {
-                PositionStates::empty()
-            })
-        }
-        Ast::Dot => {
-            let Some((ch, next)) = char_at(line, position) else {
-                return Ok(PositionStates::empty());
-            };
-            Ok(if ch != '\n' || flags.dot_matches_new_line {
-                PositionStates::one(next)
-            } else {
-                PositionStates::empty()
-            })
-        }
-        Ast::Grapheme => Ok(
-            grapheme_end(line, position).map_or_else(PositionStates::empty, PositionStates::one)
-        ),
-        Ast::Class(class) => {
-            let Some((ch, next)) = char_at(line, position) else {
-                return Ok(PositionStates::empty());
-            };
-            Ok(if class_contains(class, ch, flags) {
-                PositionStates::one(next)
-            } else {
-                PositionStates::empty()
-            })
-        }
-        Ast::Anchor(anchor) => Ok(if anchor_matches(*anchor, line, position, ctx) {
-            PositionStates::one(position)
-        } else {
-            PositionStates::empty()
-        }),
-        Ast::Concat(nodes) => {
-            let mut positions = PositionStates::one(position);
-            for node in nodes {
-                let mut next = PositionStates::empty();
-                for position in positions {
-                    let matches = match_position_node(node, line, position, ctx, flags, budget)?;
-                    push_limited_positions(&mut next, matches);
+        Ast::Concat(nodes) if !nodes.is_empty() => {
+            let (last, init) = nodes.split_last().expect("not empty");
+            let starts = match_position_concat(init, line, position, ctx, flags, budget)?;
+            // Later starts rank below every end of earlier ones, so a start
+            // whose ends were cut without one found ends the search.
+            let outer = std::mem::take(&mut budget.truncated);
+            for start in starts {
+                let end = match_position_first(last, line, start, ctx, flags, budget)?;
+                if end.is_some() || budget.truncated {
+                    budget.truncated |= outer;
+                    return Ok(end);
                 }
-                if next.is_empty() {
-                    return Ok(PositionStates::empty());
-                }
-                positions = next;
             }
-            Ok(positions)
+            budget.truncated = outer;
+            Ok(None)
         }
+        Ast::Alternation(branches) => {
+            if let Some(positions) =
+                match_cpp_space_comment_separator_positions(branches, line, position, ctx)
+            {
+                return Ok(positions.into_first());
+            }
+            let outer = std::mem::take(&mut budget.truncated);
+            for branch in branches {
+                let end = match_position_first(branch, line, position, ctx, flags, budget)?;
+                if end.is_some() || budget.truncated {
+                    budget.truncated |= outer;
+                    return Ok(end);
+                }
+            }
+            budget.truncated = outer;
+            Ok(None)
+        }
+        Ast::Group { child, .. } => match_position_first(child, line, position, ctx, flags, budget),
+        Ast::Flags {
+            flags: local,
+            child,
+        } => match_position_first(child, line, position, ctx, *local, budget),
+        _ => Ok(match_position_node_inner(ast, line, position, ctx, flags, budget)?.into_first()),
+    }
+}
+
+/// The ends of `nodes` in sequence at `position`, in preference order, one
+/// per position.
+fn match_position_concat(
+    nodes: &[Ast],
+    line: &str,
+    position: usize,
+    ctx: AnchorContext,
+    flags: RegexFlags,
+    budget: &mut StepBudget,
+) -> Result<PositionStates, BudgetExceeded> {
+    let mut positions = PositionStates::one(position);
+    for node in nodes {
+        let mut next = PositionStates::empty();
+        let mut filter = PositionFilter::default();
+        let leaf = is_leaf(node);
+        let chain = chain_repeat(node);
+        // Positions after one whose ends were cut rank below those dropped.
+        let outer = std::mem::take(&mut budget.truncated);
+        for position in positions {
+            if let Some((atom, min, greedy)) = chain {
+                budget.step()?;
+                let ends = walk_chain(
+                    atom, min, greedy, line, position, flags, budget, &next, &filter,
+                )?;
+                push_unique_positions(&mut next, &mut filter, ends, line);
+                continue;
+            }
+            if leaf {
+                // A leaf ends at one position or none: match it in place, at
+                // the step a call would charge.
+                budget.step()?;
+                if let Some(Some(end)) = leaf_position_end(node, line, position, ctx, flags) {
+                    push_unique_positions(&mut next, &mut filter, PositionStates::one(end), line);
+                }
+                continue;
+            }
+            let matches = match_position_node(node, line, position, ctx, flags, budget)?;
+            push_unique_positions(&mut next, &mut filter, matches, line);
+            if budget.truncated {
+                break;
+            }
+        }
+        budget.truncated |= outer;
+        if next.is_empty() {
+            return Ok(PositionStates::empty());
+        }
+        positions = next;
+    }
+    Ok(positions)
+}
+
+fn match_position_node_inner(
+    ast: &Ast,
+    line: &str,
+    position: usize,
+    ctx: AnchorContext,
+    flags: RegexFlags,
+    budget: &mut StepBudget,
+) -> Result<PositionStates, BudgetExceeded> {
+    if let Some(end) = leaf_position_end(ast, line, position, ctx, flags) {
+        return Ok(end.map_or_else(PositionStates::empty, PositionStates::one));
+    }
+    match ast {
+        Ast::Empty
+        | Ast::Literal(_)
+        | Ast::Dot
+        | Ast::Grapheme
+        | Ast::Class(_)
+        | Ast::Anchor(_) => unreachable!("leaf nodes are matched above"),
+        Ast::Concat(nodes) => match_position_concat(nodes, line, position, ctx, flags, budget),
         Ast::Alternation(branches) => {
             if let Some(positions) =
                 match_cpp_space_comment_separator_positions(branches, line, position, ctx)
@@ -1403,10 +1771,17 @@ fn match_position_node(
                 return Ok(positions);
             }
             let mut out = PositionStates::empty();
+            let mut filter = PositionFilter::default();
+            // Branches after a cut one rank below its dropped ends.
+            let outer = std::mem::take(&mut budget.truncated);
             for branch in branches {
                 let matches = match_position_node(branch, line, position, ctx, flags, budget)?;
-                push_limited_positions(&mut out, matches);
+                push_unique_positions(&mut out, &mut filter, matches, line);
+                if budget.truncated {
+                    break;
+                }
             }
+            budget.truncated |= outer;
             Ok(out)
         }
         Ast::Repeat {
@@ -1436,24 +1811,32 @@ fn match_position_node(
         } => match_position_node(child, line, position, ctx, *local, budget),
         Ast::Look { kind, child } => match kind {
             LookKind::Ahead => {
-                let matches = match_position_node(child, line, position, ctx, flags, budget)?;
-                Ok(if matches.is_empty() {
+                let matched = budget.exact_miss(
+                    |budget| match_position_first(child, line, position, ctx, flags, budget),
+                    Option::is_none,
+                )?;
+                Ok(if matched.is_none() {
                     PositionStates::empty()
                 } else {
                     PositionStates::one(position)
                 })
             }
             LookKind::NotAhead => {
-                let matches = match_position_node(child, line, position, ctx, flags, budget)?;
-                Ok(if matches.is_empty() {
+                let matched = budget.exact_miss(
+                    |budget| match_position_first(child, line, position, ctx, flags, budget),
+                    Option::is_none,
+                )?;
+                Ok(if matched.is_none() {
                     PositionStates::one(position)
                 } else {
                     PositionStates::empty()
                 })
             }
             LookKind::Behind | LookKind::NotBehind => {
-                let matched =
-                    position_lookbehind_matches(child, line, position, ctx, flags, budget)?;
+                let matched = budget.exact_miss(
+                    |budget| position_lookbehind_matches(child, line, position, ctx, flags, budget),
+                    |matched| !matched,
+                )?;
                 let accepted = if *kind == LookKind::Behind {
                     matched
                 } else {
@@ -1480,9 +1863,8 @@ pub(crate) fn recursive_position_span(
     ctx: AnchorContext,
 ) -> Option<std::ops::Range<usize>> {
     let mut budget = StepBudget::new(DEFAULT_STEP_BUDGET);
-    match_position_node(&parsed.ast, line, start, ctx, parsed.flags, &mut budget)
+    match_position_first(&parsed.ast, line, start, ctx, parsed.flags, &mut budget)
         .ok()?
-        .into_first()
         .map(|end| start..end)
 }
 
@@ -1493,8 +1875,11 @@ fn recursive_position_end(
     ctx: AnchorContext,
     budget: &mut StepBudget,
 ) -> Result<Option<usize>, FallbackError> {
-    match_position_node(&parsed.ast, line, start, ctx, parsed.flags, budget)
-        .map(PositionStates::into_first)
+    budget
+        .exact_miss(
+            |budget| match_position_first(&parsed.ast, line, start, ctx, parsed.flags, budget),
+            Option::is_none,
+        )
         .map_err(|_| FallbackError::BudgetExceeded {
             steps: budget.used(),
         })
@@ -1600,32 +1985,36 @@ fn match_position_repeat(
         if count < min {
             return Ok(PositionStates::empty());
         }
-        let accepted = &positions[min..];
         if possessive {
-            return Ok(accepted
+            return Ok(positions[min..]
                 .last()
                 .copied()
                 .map_or_else(PositionStates::empty, PositionStates::one));
         }
-        let mut out = Vec::with_capacity(accepted.len().min(STATE_LIMIT));
+        // Distinct positions, at most one per byte of the line.
+        positions.drain(..min);
         if greedy {
-            out.extend(accepted.iter().rev().copied().take(STATE_LIMIT));
-        } else {
-            out.extend(accepted.iter().copied().take(STATE_LIMIT));
+            positions.reverse();
         }
-        return Ok(PositionStates::from_vec(out));
+        return Ok(PositionStates::from_vec(positions));
     }
 
     if possessive {
         let max = max.unwrap_or_else(|| line.len().saturating_sub(position).saturating_add(1));
         let mut current = position;
         let mut count = 0usize;
+        let outer = std::mem::take(&mut budget.truncated);
         while count < max && (greedy || count < min) {
             budget.step()?;
-            let Some(next) = match_position_node(node, line, current, ctx, flags, budget)?
+            let first = match_position_node(node, line, current, ctx, flags, budget)?
                 .into_iter()
-                .next()
-            else {
+                .next();
+            if std::mem::take(&mut budget.truncated) && first.is_none() {
+                // The iteration's first end, if any, was dropped.
+                budget.truncated = true;
+                return Ok(PositionStates::empty());
+            }
+            let Some(next) = first else {
                 break;
             };
             count += 1;
@@ -1635,6 +2024,7 @@ fn match_position_repeat(
             }
             current = next;
         }
+        budget.truncated = outer;
         return Ok(if count >= min {
             PositionStates::one(current)
         } else {
@@ -1650,15 +2040,18 @@ fn match_position_repeat(
     }
     let mut stack = vec![Work::Visit(0, position)];
     let mut accepted: Vec<usize> = Vec::new();
+    let mut filter = PositionFilter::default();
+    let stack_limit = STATE_LIMIT.max(line.len() + 1);
+    // Dropped iterations rank above all work still stacked, which is then
+    // dropped too (see `match_repeat`).
+    let outer = std::mem::take(&mut budget.truncated);
+    let mut cut = false;
     while let Some(work) = stack.pop() {
         budget.step()?;
         let (count, current) = match work {
             Work::Accept(position) => {
-                if !accepted.contains(&position) {
+                if filter.admit(position, accepted.iter().copied(), accepted.len(), line) {
                     accepted.push(position);
-                    if accepted.len() >= STATE_LIMIT {
-                        break;
-                    }
                 }
                 continue;
             }
@@ -1667,8 +2060,15 @@ fn match_position_repeat(
         if greedy && count >= min {
             stack.push(Work::Accept(current));
         }
-        if count < max && stack.len() < STATE_LIMIT {
+        if count < max && stack.len() >= stack_limit {
+            stack.clear();
+            cut = true;
+        } else if count < max {
             let next_positions = match_position_node(node, line, current, ctx, flags, budget)?;
+            if std::mem::take(&mut budget.truncated) {
+                stack.clear();
+                cut = true;
+            }
             let push = |next: usize, stack: &mut Vec<Work>| {
                 if next == current {
                     if count < min {
@@ -1692,20 +2092,124 @@ fn match_position_repeat(
             stack.push(Work::Accept(current));
         }
     }
+    budget.truncated = outer || cut;
     Ok(PositionStates::from_vec(accepted))
 }
 
-fn push_limited_positions(target: &mut PositionStates, states: PositionStates) {
-    for position in states {
-        if match target {
-            PositionStates::Empty => 0,
-            PositionStates::One(_) => 1,
-            PositionStates::Many(positions) => positions.len(),
-        } >= STATE_LIMIT
-        {
-            break;
+/// The atom, minimum, and greediness of a repeat of a single-step atom with
+/// no upper bound and no possessive or atomic mode, such as `.*` or `\s+`.
+fn chain_repeat(ast: &Ast) -> Option<(&Ast, usize, bool)> {
+    match ast {
+        Ast::Repeat {
+            node,
+            min,
+            max: None,
+            greedy,
+            possessive: false,
+            atomic: false,
+        } if is_simple_repeat_atom(node) => Some((node, *min, *greedy)),
+        _ => None,
+    }
+}
+
+/// The ends of a [`chain_repeat`] at `position` that `next` does not list
+/// yet, in preference order, for a concatenation that evaluates it from
+/// several positions into `next`.
+///
+/// From each position the atom has one next position, so the repeat walks
+/// a chain to where the atom fails, and every chain position at least `min`
+/// steps in is an end. Once a walk reaches a position `next` lists, an
+/// earlier walk listed that position and every one after it on the chain,
+/// so walking on would only find ends already listed. Stopping there keeps
+/// `.*` after `\s*`, or `a*` after `a*`, linear in the line rather than
+/// quadratic.
+#[allow(clippy::too_many_arguments)]
+fn walk_chain(
+    atom: &Ast,
+    min: usize,
+    greedy: bool,
+    line: &str,
+    position: usize,
+    flags: RegexFlags,
+    budget: &mut StepBudget,
+    next: &PositionStates,
+    filter: &PositionFilter,
+) -> Result<PositionStates, BudgetExceeded> {
+    let listed = |position: usize| match next {
+        PositionStates::Empty => false,
+        PositionStates::One(first) => *first == position,
+        PositionStates::Many(listed) => filter.contains(position, listed.iter().copied()),
+    };
+    let mut ends = Vec::new();
+    let mut current = position;
+    let mut count = 0usize;
+    while !listed(current) {
+        if count >= min {
+            ends.push(current);
         }
-        target.push(position);
+        budget.step()?;
+        match simple_repeat_next(atom, line, current, flags) {
+            Some(after) if after != current => current = after,
+            _ => break,
+        }
+        count += 1;
+    }
+    if greedy {
+        ends.reverse();
+    }
+    Ok(PositionStates::from_vec(ends))
+}
+
+/// Whether `ast` is a node that ends at one position or none.
+fn is_leaf(ast: &Ast) -> bool {
+    matches!(
+        ast,
+        Ast::Empty | Ast::Literal(_) | Ast::Dot | Ast::Grapheme | Ast::Class(_) | Ast::Anchor(_)
+    )
+}
+
+/// Where a leaf node (see [`is_leaf`]) matched at `position` ends, or
+/// `None` when `ast` is not a leaf.
+fn leaf_position_end(
+    ast: &Ast,
+    line: &str,
+    position: usize,
+    ctx: AnchorContext,
+    flags: RegexFlags,
+) -> Option<Option<usize>> {
+    Some(match ast {
+        Ast::Empty => Some(position),
+        Ast::Literal(literal) => match_literal_end(line, position, literal, flags),
+        Ast::Dot => char_at(line, position)
+            .filter(|&(ch, _)| ch != '\n' || flags.dot_matches_new_line)
+            .map(|(_, next)| next),
+        Ast::Grapheme => grapheme_end(line, position),
+        Ast::Class(class) => char_at(line, position)
+            .filter(|&(ch, _)| class_contains(class, ch, flags))
+            .map(|(_, next)| next),
+        Ast::Anchor(anchor) => anchor_matches(*anchor, line, position, ctx).then_some(position),
+        _ => return None,
+    })
+}
+
+/// Appends the positions of `states` that `target` does not hold yet.
+fn push_unique_positions(
+    target: &mut PositionStates,
+    filter: &mut PositionFilter,
+    states: PositionStates,
+    line: &str,
+) {
+    for position in states {
+        let new = match target {
+            PositionStates::Empty => true,
+            PositionStates::One(first) => *first != position,
+            PositionStates::Many(listed) => {
+                filter.admit(position, listed.iter().copied(), listed.len(), line)
+            }
+        };
+        if new {
+            target.push(position);
+        }
     }
 }
 
@@ -1725,6 +2229,21 @@ fn match_node(
     parsed: &ParsedRegex,
 ) -> Result<VmStates, BudgetExceeded> {
     budget.step()?;
+    budget.enter()?;
+    let states = match_node_inner(ast, line, state, ctx, flags, budget, parsed);
+    budget.leave();
+    states
+}
+
+fn match_node_inner(
+    ast: &Ast,
+    line: &str,
+    state: VmState,
+    ctx: AnchorContext,
+    flags: RegexFlags,
+    budget: &mut StepBudget,
+    parsed: &ParsedRegex,
+) -> Result<VmStates, BudgetExceeded> {
     match ast {
         Ast::Empty => Ok(VmStates::one(state)),
         Ast::Literal(literal) => match_literal(literal, line, state, flags, budget),
@@ -1739,16 +2258,26 @@ fn match_node(
         Ast::Concat(nodes) => match_concat(nodes, line, state, ctx, flags, budget, parsed),
         Ast::Alternation(branches) => {
             if state.captures.is_empty()
-                && let Some(states) = match_cpp_space_comment_separator(branches, line, &state, ctx)
+                && let Some(states) =
+                    match_cpp_space_comment_separator(branches, line, &state, ctx, budget)
             {
                 return Ok(states);
             }
+            // Each branch starts from its own copy of the state.
+            budget.charge_capture_copies(branches.len(), state.captures.len())?;
             let mut out = VmStates::empty();
+            let mut filter = PositionFilter::default();
+            // Branches after a cut one rank below its dropped states.
+            let outer = std::mem::take(&mut budget.truncated);
             for branch in branches {
                 let branch_states =
                     match_node(branch, line, state.clone(), ctx, flags, budget, parsed)?;
-                push_limited(&mut out, branch_states);
+                push_states(&mut out, &mut filter, branch_states, line, budget, parsed);
+                if budget.truncated {
+                    break;
+                }
             }
+            budget.truncated |= outer;
             Ok(out)
         }
         Ast::Repeat {
@@ -1853,6 +2382,7 @@ fn match_cpp_space_comment_separator(
     line: &str,
     state: &VmState,
     ctx: AnchorContext,
+    budget: &mut StepBudget,
 ) -> Option<VmStates> {
     let positions = cpp_space_comment_separator_positions(branches, line, state.pos, ctx)?;
     let mut out = VmStates::empty();
@@ -1863,6 +2393,7 @@ fn match_cpp_space_comment_separator(
                 pos,
                 ..state.clone()
             }),
+            budget,
         );
     }
     Some(out)
@@ -2113,10 +2644,18 @@ fn match_concat(
     let mut states = VmStates::one(state);
     for node in nodes {
         let mut next = VmStates::empty();
+        let mut filter = PositionFilter::default();
+        // States after one whose successors were cut rank below those
+        // dropped, as do states past a cut of `next` itself.
+        let outer = std::mem::take(&mut budget.truncated);
         for state in states {
             let states = match_node(node, line, state, ctx, flags, budget, parsed)?;
-            push_limited(&mut next, states);
+            push_states(&mut next, &mut filter, states, line, budget, parsed);
+            if budget.truncated {
+                break;
+            }
         }
+        budget.truncated |= outer;
         if next.is_empty() {
             return Ok(VmStates::empty());
         }
@@ -2233,12 +2772,21 @@ fn match_repeat(
         let max = max.unwrap_or_else(|| line.len().saturating_sub(state.pos).saturating_add(1));
         let mut current = state;
         let mut count = 0usize;
+        let outer = std::mem::take(&mut budget.truncated);
         while count < max && (greedy || count < min) {
+            // A step, the body's copy of `current`, and the comparison that
+            // ends a zero-width iteration.
             budget.step()?;
-            let Some(next) = match_node(node, line, current.clone(), ctx, flags, budget, parsed)?
+            budget.charge_capture_copies(2, current.captures.len())?;
+            let first = match_node(node, line, current.clone(), ctx, flags, budget, parsed)?
                 .into_iter()
-                .next()
-            else {
+                .next();
+            if std::mem::take(&mut budget.truncated) && first.is_none() {
+                // The iteration's first state, if any, was dropped.
+                budget.truncated = true;
+                return Ok(VmStates::empty());
+            }
+            let Some(next) = first else {
                 break;
             };
             count += 1;
@@ -2248,6 +2796,7 @@ fn match_repeat(
                 break;
             }
         }
+        budget.truncated = outer;
         return Ok(if count >= min {
             VmStates::one(current)
         } else {
@@ -2260,68 +2809,150 @@ fn match_repeat(
     // prefers exiting, and the body's own state order is preserved either
     // way. Sorting by position here would invert the preference of lazy or
     // ordered-alternation bodies inside the repeat.
-    enum Work {
-        Visit(usize, VmState),
-        Accept(VmState),
-    }
-    let mut stack = vec![Work::Visit(0, state)];
+    let slots = state.captures.len();
     let mut accepted: Vec<VmState> = Vec::new();
+    let mut filter = PositionFilter::default();
+    let by_position = !reads_captures(parsed);
+    let accept_limit = if by_position {
+        capture_list_limit(slots)
+    } else {
+        STATE_LIMIT.min(capture_list_limit(slots))
+    };
+    let stack_limit = STATE_LIMIT
+        .max(line.len() + 1)
+        .min(capture_list_limit(slots));
+    let mut stack = vec![RepeatWork::Visit(0, state)];
+    // The stack pops in preference order, so the states a cut drops rank
+    // above all work still stacked: a cut drops that work too, leaving the
+    // states reached so far and the exit that ranks above them.
+    let outer = std::mem::take(&mut budget.truncated);
+    let mut cut = false;
     while let Some(work) = stack.pop() {
         budget.step()?;
         let (count, current) = match work {
-            Work::Accept(state) => {
-                let duplicate = accepted
-                    .iter()
-                    .any(|seen| seen.pos == state.pos && seen.captures == state.captures);
-                if !duplicate {
-                    accepted.push(state);
-                    if accepted.len() >= STATE_LIMIT {
-                        break;
-                    }
+            RepeatWork::Accept(state) => {
+                let exits = RepeatExits {
+                    by_position,
+                    limit: accept_limit,
+                };
+                if exits.accept(&mut accepted, &mut filter, state, line, budget)? {
+                    // With every position listed, no state is lost.
+                    cut |= !stack.is_empty() && !(by_position && accepted.len() > line.len());
+                    break;
                 }
                 continue;
             }
-            Work::Visit(count, state) => (count, state),
+            RepeatWork::Visit(count, state) => (count, state),
         };
+        // This visit's copies of `current`: an exit state once the minimum
+        // is met, and the body's input while another iteration may follow.
+        budget
+            .charge_capture_copies(usize::from(count >= min) + usize::from(count < max), slots)?;
         if greedy && count >= min {
             // Popped after the children below, so exiting stays the least
             // preferred continuation of this iteration count.
-            stack.push(Work::Accept(current.clone()));
+            stack.push(RepeatWork::Accept(current.clone()));
         }
         let mut lazy_accept = (!greedy && count >= min).then(|| current.clone());
-        if count < max && stack.len() < STATE_LIMIT {
+        if count < max && stack.len() >= stack_limit {
+            stack.clear();
+            cut = true;
+        } else if count < max {
             let next_states = match_node(node, line, current.clone(), ctx, flags, budget, parsed)?;
-            let push = |next: VmState, stack: &mut Vec<Work>| {
-                // Zero-width quantified atoms are legal in Oniguruma, but
-                // cannot be allowed to loop forever. They must still run
-                // enough times to satisfy a finite minimum, and a
-                // capture-changing zero-width iteration is meaningful once
-                // before it stabilizes.
-                if next.pos == current.pos && next.captures == current.captures {
-                    if count < min {
-                        stack.push(Work::Visit(count + 1, next));
-                    }
-                    return;
-                }
-                stack.push(Work::Visit(count + 1, next));
-            };
-            match next_states {
-                VmStates::Empty => {}
-                VmStates::One(next) => push(next, &mut stack),
-                VmStates::Many(states) => {
-                    // Reverse so the body's first-preference state pops first.
-                    for next in states.into_iter().rev() {
-                        push(next, &mut stack);
-                    }
-                }
+            if std::mem::take(&mut budget.truncated) {
+                stack.clear();
+                cut = true;
             }
+            push_repeat_visits(&mut stack, next_states, &current, count, min, budget)?;
         }
         if let Some(state) = lazy_accept.take() {
             // Pushed after the children, so exiting pops first for lazy.
-            stack.push(Work::Accept(state));
+            stack.push(RepeatWork::Accept(state));
         }
     }
+    budget.truncated = outer || cut;
     Ok(VmStates::from_vec(accepted))
+}
+
+/// Pending work in [`match_repeat`]'s depth-first search.
+enum RepeatWork {
+    /// Try another iteration from a state reached after this many.
+    Visit(usize, VmState),
+    /// Emit a state as one of the repeat's exits.
+    Accept(VmState),
+}
+
+/// How [`match_repeat`] keeps its exit states. Kept apart from it, as is
+/// [`push_repeat_visits`], so that their locals stay off the stack frames
+/// that recursion through a repeat stacks up.
+struct RepeatExits {
+    /// Captures are never read, so one exit per position suffices.
+    by_position: bool,
+    /// Most exits kept.
+    limit: usize,
+}
+
+impl RepeatExits {
+    /// Adds `state` to `accepted` unless an equivalent exit is already
+    /// there: one at its position (see [`PositionFilter`]) or, where
+    /// captures are read, one with its captures as well. Returns whether
+    /// `accepted` is full.
+    fn accept(
+        &self,
+        accepted: &mut Vec<VmState>,
+        filter: &mut PositionFilter,
+        state: VmState,
+        line: &str,
+        budget: &mut StepBudget,
+    ) -> Result<bool, BudgetExceeded> {
+        if self.by_position {
+            let listed = accepted.iter().map(|seen| seen.pos);
+            if !filter.admit(state.pos, listed, accepted.len(), line) {
+                return Ok(false);
+            }
+        } else {
+            for seen in accepted.iter().filter(|seen| seen.pos == state.pos) {
+                budget.charge_captures(state.captures.len())?;
+                if seen.captures == state.captures {
+                    return Ok(false);
+                }
+            }
+        }
+        accepted.push(state);
+        Ok(accepted.len() >= self.limit)
+    }
+}
+
+/// Pushes the states one more iteration of a repeat's body reached from
+/// `current`, the state after `count` iterations, so that the body's first
+/// preference pops first.
+fn push_repeat_visits(
+    stack: &mut Vec<RepeatWork>,
+    next_states: VmStates,
+    current: &VmState,
+    count: usize,
+    min: usize,
+    budget: &mut StepBudget,
+) -> Result<(), BudgetExceeded> {
+    let mut push = |next: VmState| {
+        // Zero-width quantified atoms are legal in Oniguruma, but cannot be
+        // allowed to loop forever. They must still run enough times to
+        // satisfy a finite minimum, and a capture-changing zero-width
+        // iteration is meaningful once before it stabilizes.
+        if next.pos == current.pos {
+            budget.charge_captures(current.captures.len())?;
+            if next.captures == current.captures && count >= min {
+                return Ok(());
+            }
+        }
+        stack.push(RepeatWork::Visit(count + 1, next));
+        Ok(())
+    };
+    match next_states {
+        VmStates::Empty => Ok(()),
+        VmStates::One(next) => push(next),
+        VmStates::Many(states) => states.into_iter().rev().try_for_each(push),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2360,25 +2991,33 @@ fn match_simple_repeat(
         return Ok(Some(VmStates::empty()));
     }
     let accepted_positions = &positions[min..];
+    let slots = state.captures.len();
     if possessive {
         let Some(pos) = accepted_positions.last().copied() else {
             return Ok(Some(VmStates::empty()));
         };
+        budget.charge_captures(slots)?;
         return Ok(Some(VmStates::one(VmState {
             pos,
             captures: state.captures.clone(),
         })));
     }
-    let mut states = Vec::with_capacity(accepted_positions.len().min(STATE_LIMIT));
+    // Distinct positions, each paid for by a step above, as many as their
+    // capture slots allow, each with its own copy of the captures.
+    let limit = capture_list_limit(slots);
+    budget.truncated |= accepted_positions.len() > limit;
+    let kept = accepted_positions.len().min(limit);
+    budget.charge_capture_copies(kept, slots)?;
+    let mut states = Vec::with_capacity(kept);
     if greedy {
-        for pos in accepted_positions.iter().rev().copied().take(STATE_LIMIT) {
+        for pos in accepted_positions.iter().rev().copied().take(limit) {
             states.push(VmState {
                 pos,
                 captures: state.captures.clone(),
             });
         }
     } else {
-        for pos in accepted_positions.iter().copied().take(STATE_LIMIT) {
+        for pos in accepted_positions.iter().copied().take(limit) {
             states.push(VmState {
                 pos,
                 captures: state.captures.clone(),
@@ -2421,7 +3060,10 @@ fn match_look(
 ) -> Result<VmStates, BudgetExceeded> {
     if kind == LookKind::Ahead {
         let position = state.pos;
-        let mut states = match_node(child, line, state, ctx, flags, budget, parsed)?;
+        let mut states = budget.exact_miss(
+            |budget| match_node(child, line, state, ctx, flags, budget, parsed),
+            |states: &VmStates| states.is_empty(),
+        )?;
         for matched in states.iter_mut() {
             matched.pos = position;
         }
@@ -2430,7 +3072,11 @@ fn match_look(
     match kind {
         LookKind::Ahead => unreachable!("positive lookahead returned above"),
         LookKind::NotAhead => {
-            let states = match_node(child, line, state.clone(), ctx, flags, budget, parsed)?;
+            budget.charge_captures(state.captures.len())?;
+            let states = budget.exact_miss(
+                |budget| match_node(child, line, state.clone(), ctx, flags, budget, parsed),
+                |states: &VmStates| states.is_empty(),
+            )?;
             Ok(if states.is_empty() {
                 VmStates::one(state)
             } else {
@@ -2439,30 +3085,31 @@ fn match_look(
         }
         LookKind::Behind | LookKind::NotBehind => {
             let end = state.pos;
-            let matched =
-                if let Some((min_width, max_width)) = lookbehind_byte_width_bounds(child, flags) {
-                    if let Some(latest_start) = end.checked_sub(min_width) {
-                        let earliest_start = end.saturating_sub(max_width);
-                        lookbehind_state_in_window(
-                            child,
-                            line,
-                            earliest_start,
-                            latest_start,
-                            end,
-                            &state,
-                            ctx,
-                            flags,
-                            budget,
-                            parsed,
-                        )?
-                    } else {
-                        None
-                    }
-                } else {
-                    lookbehind_state_in_window(
+            let window = |budget: &mut StepBudget| {
+                let Some((min_width, max_width)) = lookbehind_byte_width_bounds(child, flags)
+                else {
+                    return lookbehind_state_in_window(
                         child, line, 0, end, end, &state, ctx, flags, budget, parsed,
-                    )?
+                    );
                 };
+                let Some(latest_start) = end.checked_sub(min_width) else {
+                    return Ok(None);
+                };
+                let earliest_start = end.saturating_sub(max_width);
+                lookbehind_state_in_window(
+                    child,
+                    line,
+                    earliest_start,
+                    latest_start,
+                    end,
+                    &state,
+                    ctx,
+                    flags,
+                    budget,
+                    parsed,
+                )
+            };
+            let matched = budget.exact_miss(window, Option::is_none)?;
             match (kind, matched) {
                 (LookKind::Behind, Some(mut matched)) => {
                     matched.pos = end;
@@ -2495,6 +3142,7 @@ fn lookbehind_state_in_window(
         if !line.is_char_boundary(start) {
             continue;
         }
+        budget.charge_captures(state.captures.len())?;
         let probe = VmState {
             pos: start,
             captures: state.captures.clone(),
@@ -2502,6 +3150,11 @@ fn lookbehind_state_in_window(
         let states = match_node(child, line, probe, ctx, flags, budget, parsed)?;
         if let Some(matched) = states.into_iter().find(|end_state| end_state.pos == end) {
             return Ok(Some(matched));
+        }
+        if budget.truncated {
+            // A dropped state from this start may end here, and would rank
+            // above any from a later start.
+            return Ok(None);
         }
     }
     Ok(None)
@@ -2668,9 +3321,42 @@ fn ast_exact_literal(ast: &Ast) -> Option<String> {
     }
 }
 
-fn push_limited(out: &mut VmStates, states: VmStates) {
+/// Appends `states` to `out`. Where captures are never read, a state at a
+/// position `out` already holds is dropped (see [`PositionFilter`]) and
+/// `out` keeps up to [`capture_list_limit`] states; otherwise it keeps up
+/// to that or [`STATE_LIMIT`], whichever is less. Either way `budget`
+/// records when states are cut.
+fn push_states(
+    out: &mut VmStates,
+    filter: &mut PositionFilter,
+    states: VmStates,
+    line: &str,
+    budget: &mut StepBudget,
+    parsed: &ParsedRegex,
+) {
+    if reads_captures(parsed) {
+        push_limited(out, states, budget);
+        return;
+    }
     for state in states {
-        if out.len() >= STATE_LIMIT {
+        let listed = out.iter().map(|seen| seen.pos);
+        if !filter.admit(state.pos, listed, out.len(), line) {
+            continue;
+        }
+        if out.len() >= capture_list_limit(state.captures.len()) {
+            budget.truncated = true;
+            break;
+        }
+        out.push(state);
+    }
+}
+
+/// Appends `states` up to [`STATE_LIMIT`] or their [`capture_list_limit`],
+/// whichever is less, recording on `budget` when any are dropped.
+fn push_limited(out: &mut VmStates, states: VmStates, budget: &mut StepBudget) {
+    for state in states {
+        if out.len() >= STATE_LIMIT.min(capture_list_limit(state.captures.len())) {
+            budget.truncated = true;
             break;
         }
         out.push(state);
@@ -4109,6 +4795,247 @@ mod tests {
         let matcher = FallbackMatcher::with_budget(r"(a+)+b", 10);
         let error = matcher.try_find("aaaaaaaaaaaa", 0, ctx()).unwrap_err();
         assert!(matches!(error, FallbackError::BudgetExceeded { .. }));
+    }
+
+    /// Runs `f` on a 2 MiB thread, the smallest stack the depth limits are
+    /// sized for, and fails the test instead of aborting on overflow.
+    fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    #[test]
+    fn deep_subroutine_recursion_reports_budget_instead_of_overflowing() {
+        // `\X` keeps these on the recursive evaluator. Each subroutine call
+        // re-enters the whole group, so a long run of `y` nests evaluator
+        // frames far deeper than the pattern itself.
+        let nested = format!("(?<a>{}\\g<a>?x{})\\X", "(?:y|".repeat(30), ")".repeat(30));
+        let line = format!("{}x", "y".repeat(300));
+        let deep = {
+            let (pattern, line) = (nested.clone(), line.clone());
+            on_small_stack(move || FallbackMatcher::new(&pattern).try_find(&line, 0, ctx()))
+        };
+        assert!(
+            matches!(deep, Err(FallbackError::BudgetExceeded { .. })),
+            "{deep:?}"
+        );
+        // Cheaper levels may fit, depending on frame sizes; they must return.
+        for pattern in [
+            r"(?<a>(?:y\g<a>?)*x)\X",
+            r"(?<a>(?>y\g<a>?))\X",
+            r"(?<a>(?<=y|^)y\g<a>?)\X",
+            r"(?<a>(?:y|(?:y|(?:y|\g<a>)))+x)\X",
+        ] {
+            let (pattern, line) = (pattern.to_owned(), line.clone());
+            let result = on_small_stack(move || {
+                FallbackMatcher::new(&pattern)
+                    .try_find(&line, 0, ctx())
+                    .map(|report| report.result)
+            });
+            assert!(
+                matches!(result, Ok(_) | Err(FallbackError::BudgetExceeded { .. })),
+                "{result:?}"
+            );
+        }
+        // Shallow recursion still matches.
+        let matcher = FallbackMatcher::new(r"(?<a>(?:y\g<a>?)*x)\X");
+        let result = matcher.find("yyyxx!", 0, ctx()).unwrap();
+        assert_eq!(result.start..result.end, 0..6);
+    }
+
+    #[test]
+    fn long_lines_keep_every_state_position() {
+        // `\w*` offers one state per position, longest first. Only the
+        // shortest can satisfy the lookbehind; past 2048 states it used to be
+        // dropped, turning Oniguruma's 0..1 into a miss.
+        let span = |matcher: &FallbackMatcher, line: &str| {
+            let report = matcher.try_find(line, 0, ctx()).unwrap();
+            report.result.map(|result| result.start..result.end)
+        };
+        let matcher = FallbackMatcher::new(r"^\w*(?<=^a)");
+        for len in [2000, 3000, 8000] {
+            assert_eq!(span(&matcher, &"a".repeat(len)), Some(0..1), "{len}");
+        }
+        // The same through a negative lookahead: its body matches 0..1.
+        let matcher = FallbackMatcher::new(r"^(?!\w*(?<=^a))\X");
+        assert_eq!(span(&matcher, &"a".repeat(3000)), None);
+        // And through the position-only evaluator, with capture-free states
+        // reached from two starts: `\s*` ends at two positions, each `.*`
+        // after it at every later one.
+        let matcher = FallbackMatcher::new(r"=(?!\s*.*=>\s*$)");
+        let line = "= ".repeat(4000);
+        let ctx = ctx();
+        let end = recursive_position_end(
+            &matcher.parsed,
+            &line,
+            0,
+            ctx,
+            &mut StepBudget::new(DEFAULT_STEP_BUDGET),
+        );
+        assert_eq!(end.unwrap(), Some(1));
+    }
+
+    #[test]
+    fn shared_repeat_chains_and_first_ends_agree_with_the_backtracker() {
+        // Repeats walked from several starts stop where an earlier walk
+        // already listed the rest of the chain, and whole patterns and
+        // lookaheads stop at their first end. Both must keep the
+        // backtracking program's leftmost-first answer at every start.
+        let patterns = [
+            r"\s*.*=",
+            r"a*a*b",
+            r"a+a*?b",
+            r"a*?a+b",
+            r"(?:x|a*)a+?a*c",
+            r"[ab]*b+a*$",
+            r"\s+\w+?\s*=",
+            r"=(?!\s*.*=>\s*$)",
+            r"(?=a*a+b)a",
+            r"(?:ab)*(?:ab)*a",
+            r"a*(?:b|a)*a",
+            r"(?:aa|a)a*b",
+        ];
+        let lines = [
+            "",
+            "aaab",
+            "aab aab",
+            "a = b => c",
+            "ababab",
+            " x =  y",
+            "aaaa",
+            "baaac",
+        ];
+        for pattern in patterns {
+            let parsed = parse(pattern);
+            let program = Program::compile(&parsed).expect("compiles");
+            for line in lines {
+                for start in (0..=line.len()).filter(|&start| line.is_char_boundary(start)) {
+                    let mut budget = StepBudget::new(DEFAULT_STEP_BUDGET);
+                    let recursive =
+                        recursive_position_end(&parsed, line, start, ctx(), &mut budget)
+                            .expect("within budget");
+                    let mut budget = StepBudget::new(DEFAULT_STEP_BUDGET);
+                    let mut scratch = BytecodeScratch::default();
+                    let expected = program
+                        .execute(line, start, ctx(), &mut budget, &mut scratch)
+                        .expect("within budget");
+                    assert_eq!(recursive, expected, "{pattern:?} on {line:?} at {start}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn capture_heavy_states_are_cut_by_their_slots() {
+        // 201 capture slots a state: a list keeps 652 of them rather than
+        // one per position, and a miss past the cut reports the budget.
+        let matcher = FallbackMatcher::new(&format!(r"^{}\w*(?<=^a)", "()".repeat(200)));
+        let fits = matcher.try_find(&"a".repeat(650), 0, ctx()).unwrap();
+        assert_eq!(
+            fits.result.map(|result| result.start..result.end),
+            Some(0..1)
+        );
+        let error = matcher.try_find(&"a".repeat(3000), 0, ctx()).unwrap_err();
+        assert!(matches!(error, FallbackError::BudgetExceeded { .. }));
+        // Few slots keep every position of an 8 KiB line; many keep a
+        // list of 3 MiB, and at least 8 states.
+        assert_eq!(capture_list_limit(16), 8192);
+        assert_eq!(capture_list_limit(201), 652);
+        assert_eq!(capture_list_limit(20_001), MIN_CAPTURE_LIST_STATES);
+    }
+
+    #[test]
+    fn a_cut_state_ends_its_sequence() {
+        // The empty branch's state ranks first, and Oniguruma's match takes
+        // `xxab` from it; the cut keeps only the longest `\w*` ends there.
+        // Going on to the `.{3005}` branch's state used to match `yab`.
+        let matcher = FallbackMatcher::new(&format!(r"(?:|.{{3005}})(\w*ab){}", "()".repeat(200)));
+        let line = format!("xxab{} yab", "a".repeat(3000));
+        let error = matcher.try_find(&line, 0, ctx()).unwrap_err();
+        assert!(matches!(error, FallbackError::BudgetExceeded { .. }));
+        let fits = matcher.try_find("xxab", 0, ctx()).unwrap();
+        assert_eq!(
+            fits.result.map(|result| result.start..result.end),
+            Some(0..4)
+        );
+    }
+
+    #[test]
+    fn a_cut_iteration_ends_a_possessive_repeat() {
+        // Oniguruma's first iteration takes `xxab`, from the shortest of the
+        // `\w*` ends; the cut keeps only the longest. Stopping there, with
+        // no iteration taken, used to match `0..0`.
+        let matcher = FallbackMatcher::new(&format!(r"(?:\w*ab{})*+", "()".repeat(200)));
+        let line = format!("xxab{}", "a".repeat(3000));
+        let error = matcher.try_find(&line, 0, ctx()).unwrap_err();
+        assert!(matches!(error, FallbackError::BudgetExceeded { .. }));
+        let fits = matcher.try_find("xxab", 0, ctx()).unwrap();
+        assert_eq!(
+            fits.result.map(|result| result.start..result.end),
+            Some(0..4)
+        );
+    }
+
+    #[test]
+    fn capture_copies_charge_a_search_less_than_its_line() {
+        // 128 slots: 2 steps of the search's own budget, 16 for its line.
+        let mut budget = StepBudget::new(1000);
+        budget.charge_captures(128).unwrap();
+        assert_eq!((budget.remaining(), budget.used()), (998, 16));
+        // Under 64 slots a copy costs the search nothing, the line 7 steps.
+        budget.charge_captures(63).unwrap();
+        assert_eq!((budget.remaining(), budget.used()), (998, 23));
+        // A shared budget is charged what its attempts used, in full.
+        let mut shared = StepBudget::new(1000);
+        let mut attempt = shared.attempt(100);
+        attempt.charge_captures(128).unwrap();
+        shared.absorb(&attempt);
+        assert_eq!(shared.remaining(), 984);
+        // A search may use 8 times its own budget and no more.
+        let mut budget = StepBudget::new(10);
+        for _ in 0..11 {
+            budget.charge_captures(63).unwrap();
+        }
+        assert_eq!(budget.used(), 77);
+        assert_eq!(budget.charge_captures(63), Err(BudgetExceeded));
+        assert!(budget.is_exhausted());
+    }
+
+    #[test]
+    fn capture_reading_state_cut_reports_budget_instead_of_no_match() {
+        // With a backreference, states at one position differ in their
+        // captures: `(\w*)\w*` lists 5151 of them on 100 `a`s, past the
+        // state limit, and a miss among the kept ones may hide a match.
+        let line = format!("{} x", "a".repeat(100));
+        let matcher = FallbackMatcher::new(r"^(\w*)\w*\1x");
+        let error = matcher.try_find(&line, 0, ctx()).unwrap_err();
+        assert!(matches!(error, FallbackError::BudgetExceeded { .. }));
+        // Without one, states keep one per position and the miss is exact.
+        let matcher = FallbackMatcher::new(r"^(\w*)\w*x");
+        let report = matcher.try_find(&line, 0, ctx()).unwrap();
+        assert_eq!(report.result, None);
+        assert!(report.steps > 0);
+    }
+
+    #[test]
+    fn bounded_repeat_cross_product_keeps_the_leftmost_match() {
+        // The three repeats reach thousands of combinations, but only one
+        // state per position is kept, and the first path is the leftmost
+        // match.
+        let matcher = FallbackMatcher::new(r"\G.{0,50}(.{0,22}(.*))$\X?");
+        let line = "Keep Unicode subjects visible in previews \u{1F680}";
+        let ctx = AnchorContext {
+            allow_a: true,
+            allow_g: true,
+            g_pos: 0,
+        };
+        let report = matcher.try_find(line, 0, ctx).unwrap();
+        let result = report.result.unwrap();
+        assert_eq!(result.start..result.end, 0..line.len());
     }
 
     #[test]

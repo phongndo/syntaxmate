@@ -22,6 +22,17 @@ use super::{
 const MAGIC: &[u8; 4] = b"CGIR";
 const VERSION: u16 = 1;
 
+/// Heap one decoded grammar may occupy, as charged by the decoder.
+///
+/// Encoded size alone does not bound it: every item decodes to a fixed-size
+/// value several times its varint encoding, and a one-byte string reference
+/// decodes to a copy of the string. Four times the 16 MiB of IR a bundle may
+/// hold per grammar; the largest bundled grammar is charged about 1.1 MiB.
+pub(crate) const MAX_DECODED_GRAMMAR_HEAP: usize = 64 * 1024 * 1024;
+
+/// Allocation header of an `Arc`: its strong and weak counts.
+const ARC_HEADER: usize = 2 * size_of::<usize>();
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GrammarIrError {
     TooShort,
@@ -38,6 +49,7 @@ pub(crate) enum GrammarIrError {
     ValueTooLarge(&'static str),
     Malformed(&'static str),
     TrailingBytes,
+    HeapLimitExceeded(usize),
 }
 
 impl fmt::Display for GrammarIrError {
@@ -82,6 +94,10 @@ impl fmt::Display for GrammarIrError {
                 write!(formatter, "malformed compiled grammar IR: {message}")
             }
             Self::TrailingBytes => formatter.write_str("compiled grammar IR has trailing bytes"),
+            Self::HeapLimitExceeded(limit) => write!(
+                formatter,
+                "decoding compiled grammar IR would exceed the {limit}-byte heap limit"
+            ),
         }
     }
 }
@@ -132,11 +148,27 @@ pub(crate) fn encode_compiled_grammar(
 }
 
 /// Decode one grammar and assign its closure-local `GrammarId`.
+///
+/// Fails rather than allocate more than [`MAX_DECODED_GRAMMAR_HEAP`].
 pub(crate) fn decode_compiled_grammar(
     id: GrammarId,
     bytes: &[u8],
 ) -> Result<CompiledGrammar, GrammarIrError> {
-    let mut cursor = Cursor::new(bytes);
+    decode_compiled_grammar_within(id, bytes, MAX_DECODED_GRAMMAR_HEAP).map(|(grammar, _)| grammar)
+}
+
+/// Decode one grammar, charging each allocation against `heap_limit` bytes
+/// before making it, and return the grammar with the heap bytes charged.
+///
+/// The charge approximates the decoded grammar's heap from the sizes of the
+/// values it holds; it is deterministic, so a grammar that decodes within a
+/// limit once always does.
+pub(crate) fn decode_compiled_grammar_within(
+    id: GrammarId,
+    bytes: &[u8],
+    heap_limit: usize,
+) -> Result<(CompiledGrammar, usize), GrammarIrError> {
+    let mut cursor = Cursor::new(bytes, heap_limit);
     if cursor.bytes(4)? != MAGIC {
         return Err(GrammarIrError::BadMagic);
     }
@@ -147,7 +179,7 @@ pub(crate) fn decode_compiled_grammar(
     if cursor.u16()? != 0 {
         return Err(GrammarIrError::Malformed("nonzero header flags"));
     }
-    let string_count = cursor.count(1, "string table")?;
+    let string_count = cursor.count_of::<Arc<str>>(1, "string table")?;
     let grammar_string_count = cursor.u32()? as usize;
     if grammar_string_count > string_count {
         return Err(GrammarIrError::Malformed(
@@ -158,8 +190,11 @@ pub(crate) fn decode_compiled_grammar(
     for _ in 0..string_count {
         let len = cursor.u32()? as usize;
         let value = std::str::from_utf8(cursor.bytes(len)?).map_err(|_| GrammarIrError::BadUtf8)?;
+        cursor.charge(ARC_HEADER + value.len())?;
         strings.push(Arc::<str>::from(value));
     }
+    // `string_names` copies the grammar's prefix of the table.
+    cursor.charge(grammar_string_count.saturating_mul(size_of::<Arc<str>>()))?;
 
     let scope_name = read_string(&mut cursor, &strings)?;
     let metadata = read_metadata(&mut cursor, &strings)?;
@@ -168,7 +203,7 @@ pub(crate) fn decode_compiled_grammar(
     let pattern_count = patterns.len();
     let scope_count = scope_names.len();
 
-    let rule_count = cursor.count(3, "rules")?;
+    let rule_count = cursor.count_of::<Rule>(3, "rules")?;
     let mut rules = Vec::with_capacity(rule_count);
     for _ in 0..rule_count {
         rules.push(read_rule(
@@ -186,7 +221,7 @@ pub(crate) fn decode_compiled_grammar(
     }
     let repository = read_repository(&mut cursor, &strings, scope_count, rule_count)?;
     let top_level = read_rule_refs(&mut cursor, &strings, scope_count, rule_count)?;
-    let injection_count = cursor.count(4, "injections")?;
+    let injection_count = cursor.count_of::<Injection>(4, "injections")?;
     let mut injections = Vec::with_capacity(injection_count);
     for _ in 0..injection_count {
         injections.push(read_injection(
@@ -198,7 +233,7 @@ pub(crate) fn decode_compiled_grammar(
     }
     cursor.finish()?;
 
-    Ok(CompiledGrammar {
+    let grammar = CompiledGrammar {
         id,
         scope_name,
         metadata,
@@ -210,7 +245,8 @@ pub(crate) fn decode_compiled_grammar(
         injections,
         scope_names,
         walk_summary: None,
-    })
+    };
+    Ok((grammar, heap_limit - cursor.heap_remaining))
 }
 
 struct StringTable {
@@ -460,6 +496,7 @@ fn read_rule(
         return Err(GrammarIrError::BadRuleId(id.0));
     }
     let local_count = cursor.count(2, "local repository")?;
+    cursor.charge(btree_heap::<String, String>(local_count))?;
     let mut local_repository = BTreeMap::new();
     for _ in 0..local_count {
         let name = read_string(cursor, strings)?;
@@ -533,6 +570,10 @@ fn read_captures(
             EMPTY.get_or_init(|| Arc::new(CaptureSpec::default())),
         ));
     }
+    cursor.charge(
+        (ARC_HEADER + size_of::<CaptureSpec>())
+            .saturating_add(btree_heap::<u32, CaptureEntry>(count)),
+    )?;
     let mut entries = BTreeMap::new();
     for _ in 0..count {
         let group = cursor.u32()?;
@@ -567,6 +608,7 @@ fn read_repository(
     rule_count: usize,
 ) -> Result<BTreeMap<String, RuleRef>, GrammarIrError> {
     let count = cursor.count(2, "repository")?;
+    cursor.charge(btree_heap::<String, RuleRef>(count))?;
     let mut repository = BTreeMap::new();
     for _ in 0..count {
         let name = read_string(cursor, strings)?;
@@ -596,7 +638,7 @@ fn read_rule_refs(
     scope_count: usize,
     rule_count: usize,
 ) -> Result<Vec<RuleRef>, GrammarIrError> {
-    let count = cursor.count(1, "rule references")?;
+    let count = cursor.count_of::<RuleRef>(1, "rule references")?;
     let mut rule_refs = Vec::with_capacity(count);
     for _ in 0..count {
         rule_refs.push(read_rule_ref(cursor, strings, scope_count, rule_count)?);
@@ -706,12 +748,14 @@ fn write_string(out: &mut Vec<u8>, strings: &StringTable, value: &str) {
     write_u32(out, strings.id(value));
 }
 
+/// Copies a table string; the copy's bytes are charged to the heap budget.
 fn read_string(cursor: &mut Cursor<'_>, strings: &[Arc<str>]) -> Result<String, GrammarIrError> {
     let id = cursor.u32()?;
-    strings
+    let value = strings
         .get(id as usize)
-        .map(|value| value.to_string())
-        .ok_or(GrammarIrError::BadStringId(id))
+        .ok_or(GrammarIrError::BadStringId(id))?;
+    cursor.charge(value.len())?;
+    Ok(value.to_string())
 }
 
 fn write_optional_string(out: &mut Vec<u8>, strings: &StringTable, value: Option<&str>) {
@@ -727,10 +771,11 @@ fn read_optional_string(
         Ok(None)
     } else {
         let id = encoded - 1;
-        strings
+        let value = strings
             .get(id as usize)
-            .map(|value| Some(value.to_string()))
-            .ok_or(GrammarIrError::BadStringId(id))
+            .ok_or(GrammarIrError::BadStringId(id))?;
+        cursor.charge(value.len())?;
+        Ok(Some(value.to_string()))
     }
 }
 
@@ -750,7 +795,7 @@ fn read_string_vec(
     cursor: &mut Cursor<'_>,
     strings: &[Arc<str>],
 ) -> Result<Vec<String>, GrammarIrError> {
-    let count = cursor.count(1, "string vector")?;
+    let count = cursor.count_of::<String>(1, "string vector")?;
     let mut values = Vec::with_capacity(count);
     for _ in 0..count {
         values.push(read_string(cursor, strings)?);
@@ -776,7 +821,7 @@ fn read_arc_string_vec(
     strings: &[Arc<str>],
     label: &'static str,
 ) -> Result<Vec<Arc<str>>, GrammarIrError> {
-    let count = cursor.count(1, label)?;
+    let count = cursor.count_of::<Arc<str>>(1, label)?;
     let mut values = Vec::with_capacity(count);
     for _ in 0..count {
         let id = cursor.u32()?;
@@ -845,18 +890,61 @@ fn write_u32(out: &mut Vec<u8>, mut value: u32) {
     out.push(value as u8);
 }
 
+/// Upper bound on the heap of a `BTreeMap<K, V>` with `len` entries: one
+/// eleven-slot leaf, then two slots and some node overhead per entry, since
+/// nodes other than the root are at least half full.
+fn btree_heap<K, V>(len: usize) -> usize {
+    const LEAF_SLOTS: usize = 11;
+    const NODE_OVERHEAD: usize = 4 * size_of::<usize>();
+    if len == 0 {
+        return 0;
+    }
+    let entry = size_of::<(K, V)>();
+    (LEAF_SLOTS * entry + NODE_OVERHEAD)
+        .saturating_add(len.saturating_mul(2 * entry + NODE_OVERHEAD))
+}
+
 struct Cursor<'a> {
     bytes: &'a [u8],
     offset: usize,
+    heap_limit: usize,
+    /// Heap bytes the decode may still allocate.
+    heap_remaining: usize,
 }
 
 impl<'a> Cursor<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, offset: 0 }
+    fn new(bytes: &'a [u8], heap_limit: usize) -> Self {
+        Self {
+            bytes,
+            offset: 0,
+            heap_limit,
+            heap_remaining: heap_limit,
+        }
     }
 
     fn remaining(&self) -> usize {
         self.bytes.len().saturating_sub(self.offset)
+    }
+
+    /// Charges `bytes` of heap before the decoder allocates them.
+    fn charge(&mut self, bytes: usize) -> Result<(), GrammarIrError> {
+        self.heap_remaining = self
+            .heap_remaining
+            .checked_sub(bytes)
+            .ok_or(GrammarIrError::HeapLimitExceeded(self.heap_limit))?;
+        Ok(())
+    }
+
+    /// Reads a count of `T` values, as [`Self::count`], and charges their
+    /// storage before the caller reserves it.
+    fn count_of<T>(
+        &mut self,
+        minimum_item_bytes: usize,
+        section: &'static str,
+    ) -> Result<usize, GrammarIrError> {
+        let count = self.count(minimum_item_bytes, section)?;
+        self.charge(count.saturating_mul(size_of::<T>()))?;
+        Ok(count)
     }
 
     fn u8(&mut self) -> Result<u8, GrammarIrError> {
@@ -1030,5 +1118,137 @@ mod tests {
             decode_compiled_grammar(GrammarId(0), &truncated),
             Err(GrammarIrError::TooShort | GrammarIrError::CountOutOfBounds(_))
         ));
+    }
+
+    /// IR for `{"scopeName": strings[0]}` with `file_types` naming table
+    /// strings and `self_refs` top-level `$self` references.
+    fn minimal_ir(
+        strings: &[&str],
+        grammar_strings: u32,
+        file_types: &[u32],
+        self_refs: usize,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC);
+        write_u16(&mut out, VERSION);
+        write_u16(&mut out, 0);
+        write_u32(&mut out, strings.len() as u32);
+        write_u32(&mut out, grammar_strings);
+        for value in strings {
+            write_u32(&mut out, value.len() as u32);
+            out.extend_from_slice(value.as_bytes());
+        }
+        write_u32(&mut out, 0); // scope name
+        write_u32(&mut out, 0); // display name
+        write_u32(&mut out, 0); // name
+        write_u32(&mut out, file_types.len() as u32);
+        for id in file_types {
+            write_u32(&mut out, *id);
+        }
+        // First-line match, injection selector, injectTo, patterns, scope
+        // names, rules and repository are absent or empty.
+        out.extend_from_slice(&[0; 7]);
+        write_u32(&mut out, self_refs as u32);
+        out.extend(std::iter::repeat_n(2, self_refs));
+        write_u32(&mut out, 0); // injections
+        out
+    }
+
+    #[test]
+    fn decoding_charges_heap_deterministically() {
+        let grammar = fixture();
+        let bytes = encode_compiled_grammar(&grammar).unwrap();
+        let (decoded, heap) =
+            decode_compiled_grammar_within(GrammarId(0), &bytes, usize::MAX).unwrap();
+        assert_eq!(
+            decoded,
+            decode_compiled_grammar(GrammarId(0), &bytes).unwrap()
+        );
+        assert!(heap > bytes.len());
+        assert_eq!(
+            decode_compiled_grammar_within(GrammarId(0), &bytes, heap)
+                .unwrap()
+                .1,
+            heap
+        );
+        assert_eq!(
+            decode_compiled_grammar_within(GrammarId(0), &bytes, heap - 1),
+            Err(GrammarIrError::HeapLimitExceeded(heap - 1))
+        );
+    }
+
+    #[test]
+    fn one_byte_string_references_are_charged_for_their_copies() {
+        let big = "a".repeat(64 * 1024);
+        let strings = ["source.fixture", big.as_str()];
+        let copies = MAX_DECODED_GRAMMAR_HEAP / big.len();
+        let fits = minimal_ir(&strings, 2, &vec![1; copies / 2], 0);
+        let (grammar, heap) =
+            decode_compiled_grammar_within(GrammarId(0), &fits, MAX_DECODED_GRAMMAR_HEAP).unwrap();
+        assert_eq!(grammar.metadata.file_types.len(), copies / 2);
+        assert!(heap > copies / 2 * big.len());
+        // About 130 KiB of IR would otherwise decode to over 64 MiB.
+        let amplified = minimal_ir(&strings, 2, &vec![1; copies], 0);
+        assert!(amplified.len() < 3 * big.len());
+        assert_eq!(
+            decode_compiled_grammar(GrammarId(0), &amplified),
+            Err(GrammarIrError::HeapLimitExceeded(MAX_DECODED_GRAMMAR_HEAP))
+        );
+    }
+
+    #[test]
+    fn small_items_are_charged_for_their_decoded_size() {
+        const LIMIT: usize = 1024 * 1024;
+        // An empty string costs a table slot and an `Arc` header.
+        let per_string = size_of::<Arc<str>>() + ARC_HEADER;
+        let empty = vec![""; LIMIT / per_string - 64];
+        let mut strings = vec!["source.fixture"];
+        strings.extend(&empty);
+        assert!(
+            decode_compiled_grammar_within(GrammarId(0), &minimal_ir(&strings, 1, &[], 0), LIMIT)
+                .is_ok()
+        );
+        strings.extend(&empty[..128]);
+        assert_eq!(
+            decode_compiled_grammar_within(GrammarId(0), &minimal_ir(&strings, 1, &[], 0), LIMIT),
+            Err(GrammarIrError::HeapLimitExceeded(LIMIT))
+        );
+
+        // A one-byte `$self` decodes to a whole `RuleRef`.
+        let refs = LIMIT / size_of::<RuleRef>();
+        let fixture = ["source.fixture"];
+        assert!(
+            decode_compiled_grammar_within(
+                GrammarId(0),
+                &minimal_ir(&fixture, 1, &[], refs - 64),
+                LIMIT
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            decode_compiled_grammar_within(
+                GrammarId(0),
+                &minimal_ir(&fixture, 1, &[], refs),
+                LIMIT
+            ),
+            Err(GrammarIrError::HeapLimitExceeded(LIMIT))
+        );
+    }
+
+    #[test]
+    fn declared_counts_are_charged_before_storage_is_reserved() {
+        // Two million rules fit three-byte minimums in 6 MB of padding, but
+        // their storage would exceed the heap limit: decoding stops at the
+        // count instead of reserving it.
+        let rules = 2_000_000;
+        assert!(rules * size_of::<Rule>() > MAX_DECODED_GRAMMAR_HEAP);
+        let mut bytes = minimal_ir(&["source.fixture"], 1, &[], 0);
+        bytes.truncate(bytes.len() - 4); // rules and everything after
+        write_u32(&mut bytes, rules as u32);
+        bytes.resize(bytes.len() + 3 * rules, 0);
+        assert_eq!(
+            decode_compiled_grammar(GrammarId(0), &bytes),
+            Err(GrammarIrError::HeapLimitExceeded(MAX_DECODED_GRAMMAR_HEAP))
+        );
     }
 }

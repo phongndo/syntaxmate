@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-syntaxmate = { path = "..", default-features = false }
+syntaxmate = { path = "..", default-features = false, features = ["html", "ansi", "diagnostics"] }
 
 [[bin]]
 name = "grammar_and_source"
@@ -21,6 +21,20 @@ bench = false
 [[bin]]
 name = "theme_json"
 path = "fuzz_targets/theme_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bundle_bytes"
+path = "fuzz_targets/bundle_bytes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "render_output"
+path = "fuzz_targets/render_output.rs"
 test = false
 doc = false
 bench = false

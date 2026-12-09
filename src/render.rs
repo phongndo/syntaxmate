@@ -621,6 +621,8 @@ pub struct AnsiOptions {
     pub colors: bool,
     /// Replace source C0/C1 control characters with visible Unicode control pictures.
     /// Newlines inserted between logical lines and horizontal tabs are preserved.
+    /// Every `\r` outside a `\r\n` line break, including one at the end of the
+    /// source, is shown as `␍`.
     pub sanitize_control_characters: bool,
     /// Paint the theme default background, instead of preserving the terminal background.
     /// Explicit token backgrounds differing from the default are always emitted with colors.
@@ -680,7 +682,9 @@ pub fn render_ansi_to(
             .map(|span| (span.range(), span.style()));
         render_ansi_line(chunk.text, spans, document.default_style, options, output)
             .map_err(write_error)?;
-        output.write_str(chunk.terminator).map_err(write_error)?;
+        output
+            .write_str(ansi_terminator(chunk.terminator, options))
+            .map_err(write_error)?;
     }
     Ok(document.status())
 }
@@ -706,7 +710,7 @@ pub(crate) fn render_ansi_compact(
             )
         });
         render_ansi_line(chunk.text, spans, defaults, options, &mut output).map_err(write_error)?;
-        output.push_str(chunk.terminator);
+        output.push_str(ansi_terminator(chunk.terminator, options));
     }
     if chunks.next().is_some() {
         return Err(compact_line_count_error());
@@ -715,6 +719,19 @@ pub(crate) fn render_ansi_compact(
         content: output,
         status,
     })
+}
+
+/// A logical line terminator as written to ANSI output.
+///
+/// `\n` and `\r\n` are kept. A bare `\r` ends only the final line and does not
+/// break it, so sanitizing shows it as `␍`, like a `\r` inside a line.
+#[cfg(feature = "ansi")]
+fn ansi_terminator<'a>(terminator: &'a str, options: &AnsiOptions) -> &'a str {
+    if options.sanitize_control_characters && terminator == "\r" {
+        "\u{240d}"
+    } else {
+        terminator
+    }
 }
 
 #[cfg(feature = "ansi")]
@@ -1355,6 +1372,34 @@ mod tests {
     }
 
     #[test]
+    fn ansi_sanitizes_a_bare_carriage_return_at_the_end_of_the_source() {
+        let theme = custom_theme();
+        let options = AnsiOptions {
+            colors: false,
+            ..AnsiOptions::default()
+        };
+        let trusted = AnsiOptions {
+            sanitize_control_characters: false,
+            ..options
+        };
+        for (source, sanitized) in [
+            ("a\r", "a␍"),
+            ("\r", "␍"),
+            ("a\rb\r", "a␍b␍"),
+            ("a\n\r", "a\n␍"),
+            ("a\r\n", "a\r\n"),
+            ("a\r\n\r", "a\r\n␍"),
+            ("a\n", "a\n"),
+        ] {
+            let document = custom_document(source, &theme);
+            let rendered = render_ansi(source, &document, &options).unwrap();
+            assert_eq!(rendered.as_str(), sanitized, "{source:?}");
+            let rendered = render_ansi(source, &document, &trusted).unwrap();
+            assert_eq!(rendered.as_str(), source, "{source:?}");
+        }
+    }
+
+    #[test]
     fn compact_public_and_writer_paths_match_for_all_modes_and_line_shapes() {
         let highlighter = Highlighter::bundled().unwrap();
         for source in [
@@ -1363,6 +1408,8 @@ mod tests {
             "\r\n\n",
             "fn main() {\n\tprintln!(\"λ<&>\x1b[31m\");\r\n}\n",
             "/* unterminated",
+            "// x\r",
+            "\r",
         ] {
             let document = highlighter
                 .highlight("rust", source, "github-dark")

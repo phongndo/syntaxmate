@@ -1,5 +1,124 @@
 # Changelog
 
+## 0.3.1 - 2026-12-09
+
+Security release: see advisory GHSA-wvgj-p5hr-6ccr. Untrusted input could make
+highlighting use excessive memory or CPU time, overflow the stack and abort the
+process, or report partial output as complete. Upgrade if you highlight
+untrusted source, or load untrusted grammars, bundles, or themes. The public API
+is unchanged, and highlighting output is unchanged for every golden case and
+every file of the generated benchmark corpora. Other output changes only where
+a line now stops at a budget and reports `Degraded`, and on some long lines
+that now match vscode-textmate.
+
+Untrusted source with bundled grammars:
+
+- Memory and time for deeply nested input are now linear in nesting depth, at
+  under 1 KB per open level, for whole documents, `Tokenizer::tokenize_line`,
+  and `HighlightSession` alike. 40 KB of `[` in JSON took 7.7 s and 4.5 GB
+  line by line and 782 MB as a document; both now take about 40 ms and 35 MB.
+  Matching injection selectors and resolving theme styles no longer rescan the
+  whole scope stack for every token.
+- A shared `Highlighter` no longer keeps every pooled tokenizer's interned data
+  forever: a tokenizer whose interned data passes 16 MiB is dropped instead of
+  pooled. Memory over 100,000 distinct documents stays flat instead of growing
+  by hundreds of megabytes.
+- One step budget now covers each multi-pattern regex search, so lines that
+  previously ran for seconds without being charged stop at the per-line budget
+  and report `Degraded`. Counting diagnostics no longer changes results. A
+  line may spend the larger of 16 million regex steps and 2,048 per byte, but
+  no more than a call of that line alone; a call may spend the larger of 32
+  million and 512 per byte of input. A dense line of a bundled grammar that
+  reaches the limit has spent 50 to 190 ms, and the costliest hostile shapes
+  measured about 0.3 s. In a sweep of dense 1–8 KB lines through every bundled
+  language, all but one of the lines 0.3.0 finished within 75 ms still
+  complete, and 29 of the 35 lines that took 0.3.0 longer, up to 0.8 s, now
+  stop at the budget. A document shares its call's budget, lines served from
+  cache included: 48 of 10,032 synthetic documents of 40 dense lines now
+  degrade partway, where 0.3.0 completed them in 5 to 90 ms, mostly from
+  cache; with each line distinct, 0.3.0 took 0.1 to 1.8 s on them.
+- Regex searches keep one candidate state per position where captures cannot
+  change the result, instead of stopping at 2,048 states. A search that does
+  cut a list of states returns a match only when no dropped state could rank
+  above it, and otherwise reports the budget. Dense long lines that reached the
+  cap, such as 8 KB of TypeScript, are highlighted completely, and some long
+  lines now match vscode-textmate where 0.3.0 did not.
+- Unknown language and theme names cost time linear in their length, and error
+  messages show at most 64 characters of the name with control and
+  bidirectional formatting characters escaped.
+- `Catalog::detect_path` no longer takes quadratic time on file names with
+  many dots.
+- With control-character sanitization on (the default), ANSI output shows a
+  bare `\r` at the very end of input as `␍` instead of writing it raw.
+- A line interrupted with `Error::Interrupted` no longer makes the next line
+  report `Degraded`.
+
+Untrusted grammars:
+
+- Repeated and cyclic `include`s are expanded once per candidate set, and sets
+  are capped at 8,192 candidates. Two `$self` includes previously aborted on a
+  5 GB allocation.
+- Capture retokenization nests at most 32 levels and shares the line's step
+  limits; injection selectors nest at most 64 levels; chained quantifiers and
+  repeated `(?i)`-style option changes count toward the regex nesting limit; the
+  recursive regex evaluator is bounded by stack use. Each of these previously
+  overflowed the stack. A pattern past the nesting limit is treated like any
+  other unsupported pattern: it never matches, does not mark lines `Degraded`,
+  and `GrammarRegistry::validate_regexes` reports it. Highlighting untrusted
+  grammars still needs a thread with at least 2 MiB of stack, the default for
+  threads spawned by Rust's standard library.
+- The multi-pattern scanner and the native regex engines (literals, word and
+  symbol sets, delimited fields, Nix URIs) charge the step budget for all
+  their work, as does the reading the VM's prefilters do between attempts, and
+  the scanner stops when the budget runs out instead of finishing first and
+  charging a fraction of its work. A grammar could make them search from every
+  token start almost uncharged: ten crafted patterns took 9 s on one 8 KB
+  line, 300 took over a second, and 1,000 literals took 1.5 s, all reporting
+  `Complete`. They now stop within about 0.3 s and report `Degraded`. The Nix
+  URI search no longer rescans a run of letters from each of its starts.
+- Begin/while conditions are checked in one pass that counts toward the line's
+  steps and regex budget and polls the interrupt.
+- A begin rule's default `captures` are compiled once and shared, instead of
+  cloned per use (exponential in nesting).
+- Copying capture vectors counts toward the regex step budget, and a list of
+  capture-carrying states holds at most 3 MiB of captures. A pattern with
+  20,000 capture groups could take minutes and nearly 1 GB per line; it now
+  stops within about 0.2 s, and one regex search holds at most about 150 MB
+  of capture state.
+
+Untrusted bundles (`Catalog::from_bytes`, `Catalog::from_static`):
+
+- Record counts, payload ranges, uncompressed lengths, metadata strings, and
+  decoded grammar data are checked against the documented limits before
+  allocation. Bundles that previously peaked at 1–4 GB are rejected in
+  milliseconds. Bundles built by `syntaxmate-bundle` load as before.
+
+Honest status:
+
+- Lines cut short by the per-call budget are no longer cached and replayed, so
+  tokenizing the same input twice gives the same result.
+- Viewports stop recording checkpoints once the call budget is spent, so a
+  viewport that reports `Complete` has the same tokens as those lines of a full
+  pass.
+  As in a full pass, a status covers only its own lines: a line over
+  `max_line_bytes` earlier in the file still shapes the state of later lines
+  that report `Complete`.
+- New `Degraded` cases (previously `Complete` with silently missing rules, or a
+  crash): include chains of 128 or more links, more than 8,192 candidates in
+  one state, captures nested past 32 levels, a regex search that exhausts its
+  state cap, and while conditions or regex searches that exhaust the line's
+  budget.
+- `diagnostics::match_regex` can report up to 8 times the requested step
+  budget, because copying capture vectors now counts toward it.
+- The `fallback_steps_total` and `fallback_steps_max` diagnostics count every
+  step charged to the budgets, including multi-pattern searches, scanning, and
+  the bytes native engines and prefilters read, so they read higher than in
+  0.3.0.
+
+Dependencies: serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650,
+RUSTSEC-2026-0659) and serde 1.0.230 in the lockfiles used to build the Python
+and JavaScript packages.
+
 ## 0.3.0 - 2026-11-01
 
 Breaking: `Error::UnknownLanguage` and `Error::UnknownTheme` now carry an

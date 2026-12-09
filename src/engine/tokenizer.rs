@@ -14,7 +14,10 @@ use std::{
 };
 
 use crate::grammars::bundle::GrammarBlob;
-use crate::types::ScopeStorage;
+use crate::types::{
+    NO_SCOPE_PATH_PARENT, SCOPE_PATH_CHUNK_LEN, ScopePathNode, ScopeStorage, SharedScopeChunk,
+    SharedScopePath, scope_path_chunk_jump,
+};
 use crate::{
     EngineHighlightedLine as HighlightedLine, HighlightScopeTable, HighlightedText,
     LineTextFingerprint, ScopeAtomId, ScopeStackId as OutputScopeStackId, SyntaxClass,
@@ -31,7 +34,9 @@ use super::grammar::{
 };
 use super::grammar_closure::{AvailabilityStep, ClosureMemberTraits};
 use super::grammar_ir::decode_compiled_grammar;
-use super::hashing::{self, FastMap, FastSet, StrMap};
+use super::hashing::{
+    self, FastMap, FastSet, StrMap, arc_heap_bytes, map_heap_bytes, vec_heap_bytes,
+};
 use super::line::{LineChunks, next_char_boundary};
 use super::regex::captures::substitute_end_pattern;
 use super::regex::{
@@ -41,6 +46,14 @@ use super::scopes::{ScopeInterner, ScopeStackInterner, ScopeTemplateId, ScopeTem
 use super::state::{GrammarId, LineTokens, PatternId, RuleId, ScopeId, ScopeStackId, StateId};
 
 const MAX_INCLUDE_DEPTH: usize = 128;
+/// Most candidates one candidate set may hold. Flattening keeps one copy of
+/// each distinct rule, so this bounds the rules a single state tries.
+const MAX_CANDIDATES_PER_SET: usize = 8192;
+/// Deepest nesting of capture retokenization (a capture's patterns matching
+/// a rule whose captures have patterns, and so on).
+const MAX_CAPTURE_DEPTH: usize = 32;
+/// Deepest nesting of parentheses and negations in an injection selector.
+const MAX_SELECTOR_NESTING: usize = 64;
 const MAX_PREPARED_GRAMMAR_WALK_STATES: usize = 1_048_576;
 const MAX_PREPARED_GRAMMAR_WALK_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PREPARED_GRAMMAR_PENDING_REFS: usize = 262_144;
@@ -48,8 +61,23 @@ const MAX_PREPARED_GRAMMAR_PENDING_BYTES: usize = 32 * 1024 * 1024;
 const MAX_TOKENIZER_STEPS_PER_LINE: usize = 20_000;
 /// How many matching steps pass between polls of a caller's interrupt.
 const INTERRUPT_POLL_STEPS: usize = 16;
-const MAX_FALLBACK_STEPS_PER_LINE: u64 = 2_000_000;
-const MIN_FALLBACK_STEPS_PER_CALL: u64 = 10_000_000;
+/// Fallback regex steps any line may spend: about 70 ms of a bundled
+/// grammar's work, at 4 to 5 ns a step. Lines over 7,812 bytes get
+/// [`FALLBACK_STEPS_PER_LINE_BYTE`] per byte instead (see
+/// [`line_fallback_step_limit`]).
+const MIN_FALLBACK_STEPS_PER_LINE: u64 = 16_000_000;
+/// Fallback regex steps one line may spend per byte. The bundled grammars'
+/// densest lines need up to about 4,100 a byte at 2 KiB (system-verilog),
+/// which the floor covers, and 2,000 at 8 KiB (splunk). Four times
+/// [`FALLBACK_STEPS_PER_SOURCE_BYTE`]: a call's budget still holds its lines
+/// to that rate on average.
+const FALLBACK_STEPS_PER_LINE_BYTE: u64 = 2048;
+/// Fallback regex steps any call may spend, so that a call of one line can
+/// reach that line's limit; larger sources get
+/// [`FALLBACK_STEPS_PER_SOURCE_BYTE`] per byte (see [`fallback_call_budget`]).
+const MIN_FALLBACK_STEPS_PER_CALL: u64 = 32_000_000;
+/// Fallback regex steps a call may spend per byte of its source: what keeps
+/// a whole document's regex work linear in its size.
 const FALLBACK_STEPS_PER_SOURCE_BYTE: u64 = 512;
 const MAX_SUBSTITUTED_END_PATTERN_LEN: usize = 4096;
 const MAX_DYNAMIC_MATCHERS: usize = 512;
@@ -65,6 +93,9 @@ const MAX_PREPARED_INJECTION_OUTCOME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PREPARED_CANDIDATE_BYTES: usize =
     MAX_PREPARED_BLUEPRINT_BYTES + MAX_PREPARED_INJECTION_OUTCOME_BYTES;
 const MAX_SCOPE_STACK_CACHE_ENTRIES: usize = 8192;
+/// Resolved incremental stacks hold one name slot per level, so the cache is
+/// also bounded by bytes: deep nesting must not multiply it by the depth.
+const MAX_SCOPE_STACK_CACHE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FRAME_NODE_CACHE_ENTRIES: usize = 16384;
 const MAX_OUTPUT_SCOPE_TABLES: usize = 512;
 const MAX_CAPTURE_RESULT_POOL_ENTRIES: usize = 16;
@@ -153,6 +184,15 @@ impl DocumentOutputLine for HighlightedLine {
 #[derive(Debug, Default, Clone)]
 struct OutputScopeTableCache {
     tables: FastMap<Vec<ScopeStackId>, Weak<HighlightScopeTable>>,
+    /// Heap bytes of the keys and of the table blocks their weak references
+    /// keep allocated.
+    retained_bytes: usize,
+}
+
+impl OutputScopeTableCache {
+    fn retained_bytes(&self) -> usize {
+        map_heap_bytes(&self.tables) + self.retained_bytes
+    }
 }
 
 struct OutputScopeTableBuilder {
@@ -194,42 +234,88 @@ impl OutputScopeTableBuilder {
             return table;
         }
 
-        let mut stacks: Vec<Arc<[ScopeAtomId]>> = Vec::with_capacity(self.output_stacks.len());
+        enum PathBase {
+            Root,
+            Output(usize),
+            Chunk(usize),
+        }
+
+        // The first pass lays out every run and assigns atom IDs in
+        // first-appearance order; the second fills the runs. Sizing the atom
+        // buffer exactly keeps one allocation per table.
+        let mut stacks = Vec::<ScopePathNode>::with_capacity(self.output_stacks.len());
+        let mut chunks = Vec::<ScopePathNode>::new();
+        // The engine stack whose innermost levels each chunk holds.
+        let mut chunk_stacks = Vec::<ScopeStackId>::new();
+        // An output stack that is a prefix of each chunk, or u32::MAX.
+        let mut chunk_ancestors = Vec::<u32>::new();
+        let mut engine_chunks = hashing::fast_map::<ScopeStackId, u32>();
+        let mut path_len = 0;
         let mut atoms = Vec::<Arc<str>>::new();
         // Scope IDs are dense interner indexes, so a vector replaces one hash
         // lookup per stack element.
         let mut atom_ids = vec![u32::MAX; scope_names.len()];
-        let mut suffix = Vec::new();
-        let mut stack_atoms = Vec::new();
+        let mut suffix = Vec::<(ScopeStackId, ScopeId)>::new();
         let mut ancestors = Vec::with_capacity(self.output_stacks.len());
         for (output_index, engine_stack) in self.output_stacks.iter().enumerate() {
             // Deeply nested documents produce many stacks that differ from an
             // already-emitted ancestor by one or two scopes. Walk only up to
-            // the nearest emitted ancestor and copy its atoms instead of
+            // the nearest emitted ancestor or shared chunk, instead of
             // resolving the full parent chain for every stack.
             suffix.clear();
             let mut cursor = *engine_stack;
-            let prefix = loop {
+            let base = loop {
                 if cursor == scope_stacks.empty() {
-                    break None;
+                    break PathBase::Root;
+                }
+                if !engine_chunks.is_empty()
+                    && let Some(chunk) = engine_chunks.get(&cursor)
+                {
+                    break PathBase::Chunk(*chunk as usize);
                 }
                 if cursor != *engine_stack
                     && let Some(ancestor) = self.engine_to_output.get(&cursor)
                     && (ancestor.0 as usize) < output_index
                 {
-                    break Some(ancestor.0 as usize);
+                    break PathBase::Output(ancestor.0 as usize);
                 }
                 if let Some(scope) = scope_stacks.top_scope(cursor) {
-                    suffix.push(scope);
+                    suffix.push((cursor, scope));
                 }
                 cursor = scope_stacks.parent(cursor);
             };
-            stack_atoms.clear();
-            if let Some(prefix) = prefix {
-                stack_atoms.extend_from_slice(&stacks[prefix]);
-            }
-            ancestors.push(prefix.map_or(u32::MAX, |prefix| prefix as u32));
-            for &scope in suffix.iter().rev() {
+            // The open run holds the levels after `parent`'s depth. It becomes
+            // a shared chunk each time it fills and the stack continues, so
+            // every run stays within SCOPE_PATH_CHUNK_LEN levels.
+            let mut run_end = cursor;
+            let (mut parent, mut depth, mut run_len, ancestor) = match base {
+                PathBase::Root => (NO_SCOPE_PATH_PARENT, 0, 0, u32::MAX),
+                PathBase::Output(prefix) => {
+                    let node = stacks[prefix];
+                    (node.parent, node.depth, node.len, prefix as u32)
+                }
+                PathBase::Chunk(chunk) => {
+                    (chunk as u32, chunks[chunk].depth, 0, chunk_ancestors[chunk])
+                }
+            };
+            ancestors.push(ancestor);
+            for &(stack, scope) in suffix.iter().rev() {
+                if run_len as usize == SCOPE_PATH_CHUNK_LEN {
+                    let chunk = chunks.len() as u32;
+                    chunks.push(ScopePathNode {
+                        parent,
+                        len: run_len,
+                        depth,
+                        jump: scope_path_chunk_jump(&chunks, parent),
+                        start: path_len,
+                    });
+                    path_len += run_len as usize;
+                    chunk_stacks.push(run_end);
+                    chunk_ancestors.push(ancestor);
+                    engine_chunks.insert(run_end, chunk);
+                    parent = chunk;
+                    run_len = 0;
+                }
                 let slot = &mut atom_ids[scope.0 as usize];
                 if *slot == u32::MAX {
                     let name = scope_names
@@ -238,17 +324,64 @@ impl OutputScopeTableBuilder {
                     *slot = atoms.len() as u32;
                     atoms.push(name);
                 }
-                stack_atoms.push(ScopeAtomId(*slot));
+                run_len += 1;
+                depth += 1;
+                run_end = stack;
             }
-            stacks.push(Arc::from(stack_atoms.as_slice()));
+            let node = match base {
+                // The stack is itself a shared chunk.
+                PathBase::Chunk(chunk) if run_len == 0 => chunks[chunk],
+                _ => {
+                    let node = ScopePathNode {
+                        parent,
+                        len: run_len,
+                        depth,
+                        jump: NO_SCOPE_PATH_PARENT,
+                        start: path_len,
+                    };
+                    path_len += run_len as usize;
+                    node
+                }
+            };
+            stacks.push(node);
         }
-        let table = Arc::new(HighlightScopeTable::from_parts(atoms, stacks, ancestors));
+        // Every run holds the innermost `len` levels of its engine stack, all
+        // of whose scopes received atom IDs above. A stack that shares a
+        // chunk's run rewrites the same atoms.
+        let mut path_atoms = vec![ScopeAtomId::default(); path_len];
+        let runs = stacks
+            .iter()
+            .zip(&self.output_stacks)
+            .chain(chunks.iter().zip(&chunk_stacks));
+        for (node, engine_stack) in runs {
+            let mut cursor = *engine_stack;
+            let mut index = node.start + node.len as usize;
+            while index > node.start && cursor != scope_stacks.empty() {
+                if let Some(scope) = scope_stacks.top_scope(cursor) {
+                    index -= 1;
+                    path_atoms[index] = ScopeAtomId(atom_ids[scope.0 as usize]);
+                }
+                cursor = scope_stacks.parent(cursor);
+            }
+            debug_assert_eq!(index, node.start);
+        }
+        let table = Arc::new(HighlightScopeTable::from_parts(
+            atoms, path_atoms, stacks, chunks, ancestors,
+        ));
         if cache.tables.len() >= MAX_OUTPUT_SCOPE_TABLES {
             cache.tables.clear();
+            cache.retained_bytes = 0;
         }
-        cache
+        let entry_bytes = vec_heap_bytes(&self.output_stacks)
+            + arc_heap_bytes(std::mem::size_of::<HighlightScopeTable>());
+        // Rebuilding a dropped table replaces the value under its old key.
+        if cache
             .tables
-            .insert(self.output_stacks, Arc::downgrade(&table));
+            .insert(self.output_stacks, Arc::downgrade(&table))
+            .is_none()
+        {
+            cache.retained_bytes += entry_bytes;
+        }
         table
     }
 }
@@ -337,20 +470,16 @@ impl TokenizerState {
     /// each state change (quadratic for deeply nested sources).
     #[cfg(test)]
     fn push_frame(&mut self, frame: Frame, interner: &mut FrameStackInternTable) {
-        self.push_frame_cached(frame, None, interner, None);
+        self.push_frame_cached(frame, None, interner);
     }
 
     /// `cached` carries a precomputed identity for fully static frames so
-    /// repeat pushes skip string hashing; `edge_cache` memoizes (parent stack,
-    /// frame) → stack id within the tokenizer-owned intern table.
+    /// repeat pushes skip string hashing.
     fn push_frame_cached(
         &mut self,
         mut frame: Frame,
         cached: Option<StaticFrameIdentity>,
         interner: &mut FrameStackInternTable,
-        edge_cache: Option<
-            &mut FastMap<(InternedFrameStackId, InternedFrameId), InternedFrameStackId>,
-        >,
     ) -> StaticFrameIdentity {
         let (identity_hash, frame_id) = match cached {
             Some(cached) => (cached.identity_hash, cached.frame_id),
@@ -370,19 +499,7 @@ impl TokenizerState {
             (identity_hash ^ (identity_hash >> 32)) as u32,
         );
         let parent_id = self.frames.interned_id();
-        frame.interned_stack_id = match edge_cache {
-            Some(edge_cache) => {
-                let key = (parent_id, frame_id);
-                if let Some(stack_id) = edge_cache.get(&key) {
-                    *stack_id
-                } else {
-                    let stack_id = interner.intern_stack_edge(parent_id, frame_id);
-                    edge_cache.insert(key, stack_id);
-                    stack_id
-                }
-            }
-            None => interner.intern_stack_edge(parent_id, frame_id),
-        };
+        frame.interned_stack_id = interner.intern_stack_edge(parent_id, frame_id);
         let identity = StaticFrameIdentity {
             identity_hash,
             frame_id,
@@ -645,6 +762,9 @@ struct FrameStackInternTable {
     frame_keys: Vec<FrameIdentityKey>,
     stack_edges: FastMap<(InternedFrameStackId, InternedFrameId), InternedFrameStackId>,
     stack_nodes: Vec<InternedFrameStackNode>,
+    /// Text lengths of interned frame keys; captured delimiters make many
+    /// of them unique to one frame.
+    key_text_bytes: usize,
 }
 
 impl FrameStackInternTable {
@@ -658,7 +778,20 @@ impl FrameStackInternTable {
                 frame: None,
                 depth: 0,
             }],
+            key_text_bytes: 0,
         }
+    }
+
+    /// Estimated heap bytes held by interned frames and stack edges.
+    fn retained_bytes(&self) -> usize {
+        // A hash bucket's id list rarely outgrows its first allocation.
+        let id_lists = self.frame_ids_by_hash.len() * 4 * std::mem::size_of::<InternedFrameId>();
+        map_heap_bytes(&self.frame_ids_by_hash)
+            + id_lists
+            + vec_heap_bytes(&self.frame_keys)
+            + self.key_text_bytes
+            + map_heap_bytes(&self.stack_edges)
+            + vec_heap_bytes(&self.stack_nodes)
     }
 
     fn intern_frame(&mut self, frame: &Frame) -> InternedFrameId {
@@ -675,6 +808,17 @@ impl FrameStackInternTable {
         }
         let id = InternedFrameId(self.frame_keys.len() as u32);
         let key = FrameIdentityKey::from_frame(frame);
+        self.key_text_bytes += [
+            &key.scope_prefix,
+            &key.name,
+            &key.content_name,
+            &key.end_pattern,
+            &key.while_pattern,
+        ]
+        .into_iter()
+        .flatten()
+        .map(|text| text.len())
+        .sum::<usize>();
         self.frame_keys.push(key);
         self.frame_ids_by_hash
             .entry(frame.identity_hash)
@@ -2684,6 +2828,14 @@ pub struct TextMateTokenizer {
     scope_stacks: ScopeStackInterner,
     current_scope_stack_cache: FastMap<CurrentScopeStackKey, CachedCurrentScopeStackIds>,
     resolved_scope_stack_cache: FastMap<ScopeStackId, Arc<ScopeStorage>>,
+    /// Estimated heap bytes of `resolved_scope_stack_cache` values.
+    resolved_scope_stack_cache_bytes: usize,
+    /// Shared name chunks of resolved stacks, keyed by the stack that ends
+    /// each chunk.
+    scope_chunk_cache: FastMap<ScopeStackId, Arc<SharedScopeChunk>>,
+    /// Injection matching for stacks deeper than one chunk; see
+    /// `injection_outcome_for_stack`.
+    deep_injections: DeepInjectionMatches,
     scope_resolution_scratch: Vec<ScopeId>,
     output_scope_table_cache: OutputScopeTableCache,
     capture_scope_templates: FastMap<(GrammarId, ScopeId), ScopeTemplateId>,
@@ -2695,7 +2847,7 @@ pub struct TextMateTokenizer {
     injection_outcome_cache: FastMap<ScopeStackId, (InjectionOutcomeId, Arc<InjectionOutcome>)>,
     prepared_injection_outcome_ids: FastMap<InjectionOutcomeId, Option<PreparedInjectionOutcomeId>>,
     inline_candidate_cache: FastMap<InlineCandidateCacheKey, Arc<CandidateSet>>,
-    include_availability_cache: RefCell<FastMap<IncludeAvailabilityNode, bool>>,
+    include_availability_cache: RefCell<FastMap<IncludeAvailabilityNode, IncludeAvailability>>,
     include_repository_names: RefCell<RepositoryNameInterner>,
     rule_repository_contexts: Arc<DeferredRuleRepositoryContexts>,
     rule_candidate_templates: RefCell<FastMap<(GrammarId, RuleId), Option<RuleCandidateTemplate>>>,
@@ -2704,8 +2856,6 @@ pub struct TextMateTokenizer {
     match_name_template_memo: FastMap<usize, (Arc<CandidateRule>, Option<ScopeTemplateId>)>,
     /// Owns exact frame identities and stack edges for this tokenizer.
     frame_stack_interner: FrameStackInternTable,
-    /// Repeat pushes of a known (parent stack, frame) transition skip interner lookup.
-    frame_edge_cache: FastMap<(InternedFrameStackId, InternedFrameId), InternedFrameStackId>,
     /// Precomputed identities for grammar-static frames, scoped to this interner.
     static_frame_identities: FastMap<StaticFrameKey, StaticFrameIdentity>,
     /// Immutable frame nodes from previous pushes, keyed by the same edge, so
@@ -2732,6 +2882,7 @@ pub struct TextMateTokenizer {
     // The caller's interrupt stopped the current line (see
     // `tokenize_line_shared_scopes_interruptible_with`).
     line_interrupted: bool,
+    line_work: LineWork,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -2739,6 +2890,199 @@ enum IncludeAvailabilityNode {
     Rule(GrammarId, GrammarId, RuleId),
     Repository(GrammarId, GrammarId, RepositoryNameId),
     TopLevel(GrammarId, GrammarId),
+}
+
+/// Outcome of an include-availability search (`refs_availability`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IncludeAvailability {
+    Available,
+    Unavailable,
+    /// The search from `depth` reached `MAX_INCLUDE_DEPTH` without finding
+    /// an available rule, so the answer is unknown. A later search from
+    /// `depth` or deeper ends the same way; a shallower one searches again.
+    /// (A byte keeps the cache entries as small as a plain flag.)
+    Limited {
+        depth: u8,
+    },
+}
+
+const _: () = assert!(MAX_INCLUDE_DEPTH <= u8::MAX as usize);
+
+impl IncludeAvailability {
+    fn limited(depth: usize) -> Self {
+        Self::Limited {
+            depth: u8::try_from(depth).unwrap_or(u8::MAX),
+        }
+    }
+}
+
+/// One include target expanded while flattening a candidate set: a rule,
+/// a repository entry, or a grammar's top level, packed into one word.
+///
+/// Repository contexts are already part of the target: contextualized
+/// references name collision-free compiled repository entries, and a rule's
+/// candidate template is fixed per rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FlattenTarget(u64);
+
+impl FlattenTarget {
+    const TOP_LEVEL: Self = Self(1);
+
+    fn rule(rule_id: RuleId) -> Self {
+        Self(u64::from(rule_id.0) << 2)
+    }
+
+    /// A repository entry, by its address in its grammar's repository map:
+    /// unique per entry and stable while flattening borrows the grammar.
+    fn repository(entry: &RuleRef) -> Self {
+        let address = std::ptr::from_ref(entry).addr() as u64;
+        debug_assert_eq!(address & 3, 0, "rule references are word aligned");
+        Self(address | 2)
+    }
+}
+
+/// A target with the grammar and `$base` it is expanded for. Together with
+/// the scope prefix these determine the candidates the target produces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FlattenKey {
+    grammar_id: GrammarId,
+    base_grammar_id: GrammarId,
+    target: FlattenTarget,
+}
+
+/// The ordered candidates of one candidate set, flattened from includes.
+///
+/// vscode-textmate collects an include again at every reference. The
+/// earliest of several candidates matching at one position wins, and two
+/// candidates from one rule, `$base`, and prefix are identical, so a later
+/// copy never wins: flattening expands each target once. That bounds the
+/// work by the distinct targets, where expanding every reference grows
+/// exponentially with repeated includes and never ends on cyclic ones
+/// (vscode-textmate overflows its stack on those).
+#[derive(Default)]
+struct CandidateFlattening {
+    candidates: Vec<Candidate>,
+    /// Targets expanded without a scope prefix. Built for every candidate
+    /// set, so its keys stay small; prefixed targets are rare.
+    expanded: FastSet<FlattenKey>,
+    expanded_with_prefix: FastSet<(FlattenKey, Arc<str>)>,
+    /// The include depth or candidate limit dropped part of the set, or the
+    /// include-availability search was cut short: lines that search this set
+    /// report Degraded.
+    limited: bool,
+}
+
+impl CandidateFlattening {
+    /// Whether to expand `key`, whose references sit `depth` includes deep.
+    fn enter(&mut self, key: FlattenKey, scope_prefix: &Option<Arc<str>>, depth: usize) -> bool {
+        let with_prefix = scope_prefix
+            .as_ref()
+            .map(|prefix| (key, Arc::clone(prefix)));
+        let seen = match &with_prefix {
+            None => self.expanded.contains(&key),
+            Some(with_prefix) => self.expanded_with_prefix.contains(with_prefix),
+        };
+        if seen {
+            return false;
+        }
+        if depth >= MAX_INCLUDE_DEPTH {
+            // Left unrecorded: a shallower reference may still expand it.
+            self.limited = true;
+            return false;
+        }
+        match with_prefix {
+            None => self.expanded.insert(key),
+            Some(with_prefix) => self.expanded_with_prefix.insert(with_prefix),
+        };
+        true
+    }
+
+    fn is_full(&self) -> bool {
+        self.candidates.len() >= MAX_CANDIDATES_PER_SET
+    }
+
+    fn push(
+        &mut self,
+        base_grammar_id: GrammarId,
+        scope_prefix: Option<Arc<str>>,
+        rule: Arc<CandidateRule>,
+    ) {
+        if self.is_full() {
+            self.limited = true;
+            return;
+        }
+        self.candidates.push(Candidate {
+            order: self.candidates.len(),
+            base_grammar_id,
+            scope_prefix,
+            rule,
+        });
+    }
+
+    /// The current frame's end candidate is kept even in a full set, so the
+    /// frame can still close.
+    fn push_end(&mut self, end: Candidate) {
+        self.candidates.push(Candidate {
+            order: self.candidates.len(),
+            ..end
+        });
+    }
+}
+
+/// Candidates of one candidate set and whether a limit cut it short.
+struct FlattenedCandidates {
+    candidates: Vec<Candidate>,
+    limited: bool,
+}
+
+impl From<CandidateFlattening> for FlattenedCandidates {
+    fn from(flattening: CandidateFlattening) -> Self {
+        Self {
+            candidates: flattening.candidates,
+            limited: flattening.limited,
+        }
+    }
+}
+
+/// Work charged to the logical line being tokenized. The main scan, the
+/// while-continuation pass, and capture retokenization at any nesting depth
+/// charge one record, so nesting cannot restart a per-line limit.
+#[derive(Debug, Clone, Copy)]
+struct LineWork {
+    /// Main-scan steps, while conditions, and capture retokenization steps,
+    /// against `MAX_TOKENIZER_STEPS_PER_LINE`.
+    steps: usize,
+    /// Fallback regex steps, against `fallback_step_limit`.
+    fallback_steps: u64,
+    /// This line's [`line_fallback_step_limit`].
+    fallback_step_limit: u64,
+    /// Fallback steps charged to the per-call budget. A cache hit for this
+    /// line charges the same amount.
+    call_steps: u64,
+    /// The per-call budget ran out during this line, so its output depends
+    /// on the earlier lines of the call: it must not be cached.
+    call_budget_exhausted: bool,
+    /// Current capture retokenization nesting.
+    capture_depth: usize,
+}
+
+impl LineWork {
+    fn for_line(line_bytes: usize) -> Self {
+        Self {
+            steps: 0,
+            fallback_steps: 0,
+            fallback_step_limit: line_fallback_step_limit(line_bytes),
+            call_steps: 0,
+            call_budget_exhausted: false,
+            capture_depth: 0,
+        }
+    }
+}
+
+impl Default for LineWork {
+    fn default() -> Self {
+        Self::for_line(0)
+    }
 }
 
 impl TextMateTokenizer {
@@ -2798,6 +3142,9 @@ impl TextMateTokenizer {
             scope_stacks: ScopeStackInterner::default(),
             current_scope_stack_cache: hashing::fast_map(),
             resolved_scope_stack_cache: hashing::fast_map(),
+            resolved_scope_stack_cache_bytes: 0,
+            scope_chunk_cache: hashing::fast_map(),
+            deep_injections: DeepInjectionMatches::default(),
             scope_resolution_scratch: Vec::new(),
             output_scope_table_cache: OutputScopeTableCache::default(),
             capture_scope_templates: hashing::fast_map(),
@@ -2815,7 +3162,6 @@ impl TextMateTokenizer {
             rule_candidate_templates: RefCell::new(hashing::fast_map()),
             match_name_template_memo: hashing::fast_map(),
             frame_stack_interner: FrameStackInternTable::new(),
-            frame_edge_cache: hashing::fast_map(),
             static_frame_identities: hashing::fast_map(),
             frame_node_cache: hashing::fast_map(),
             regex_scratch: super::regex::bytecode::BytecodeScratch::default(),
@@ -2829,6 +3175,7 @@ impl TextMateTokenizer {
             degraded_since_last: false,
             line_degraded: false,
             line_interrupted: false,
+            line_work: LineWork::default(),
         }
     }
 
@@ -2931,7 +3278,12 @@ impl TextMateTokenizer {
             let parse_text = chunk.parse_text(&mut parse_buffer);
             let tokenized = self.tokenize_line_compact_at_line(parse_text, state, line_index);
             state = tokenized.state.clone();
-            checkpoints.record_if_boundary(line_index + 1, tokenized.exit_state_id);
+            // Once the call's budget is spent, lines are cut short or skipped
+            // and their exit states are not the document's: a checkpoint
+            // would let a later call resume from them and report Complete.
+            if self.fallback_call_budget_remaining != Some(0) {
+                checkpoints.record_if_boundary(line_index + 1, tokenized.exit_state_id);
+            }
             if line_index >= visible.start {
                 visible_lines.push(tokenized);
             }
@@ -3160,6 +3512,7 @@ impl TextMateTokenizer {
         let is_first_line = line_index == 0;
         self.line_degraded = false;
         self.line_interrupted = false;
+        self.line_work = LineWork::for_line(parse_text.len());
         self.record_line_tokenized();
         let parse_fingerprint = LineTextFingerprint::from_text(parse_text);
         let entry_state_id = self.intern_state(&state);
@@ -3194,14 +3547,21 @@ impl TextMateTokenizer {
         }
         let cache_key = self.line_cache_key(entry_state_id, parse_fingerprint, is_first_line);
         if self.line_cache.is_enabled() {
-            if let Some((tokens, exit, degraded)) = self
+            if let Some((tokens, exit, degraded, call_steps)) = self
                 .line_cache
                 .get_with(&cache_key, |cached| {
-                    (cached.text.as_ref() == parse_text)
-                        .then(|| (Arc::clone(&cached.tokens), cached.exit, cached.degraded))
+                    (cached.text.as_ref() == parse_text).then(|| {
+                        (
+                            Arc::clone(&cached.tokens),
+                            cached.exit,
+                            cached.degraded,
+                            cached.fallback_call_steps,
+                        )
+                    })
                 })
                 .flatten()
                 && let Some(exit_state) = self.state_for_id(exit).cloned()
+                && self.charge_cached_line(call_steps)
             {
                 self.record_line_cache_hit();
                 if degraded {
@@ -3225,11 +3585,18 @@ impl TextMateTokenizer {
         self.regex_scratch.begin_line(parse_text);
         let mut tokens = Vec::with_capacity(parse_text.len().div_ceil(2).min(256));
         let mut cursor = 0usize;
-        let (suppressed_begin_rules, while_anchor_pos) =
-            self.apply_while_continuations(parse_text, &mut state, &mut tokens, &mut cursor);
+        // Counts every step that may poll `interrupt`, including while
+        // conditions; `self.line_work` also counts nested work.
+        let mut poll_steps = 0usize;
+        let (suppressed_begin_rules, while_anchor_pos) = self.apply_while_continuations(
+            parse_text,
+            &mut state,
+            &mut tokens,
+            &mut cursor,
+            &mut poll_steps,
+            interrupt,
+        );
 
-        let mut steps = 0usize;
-        let mut fallback_steps = 0u64;
         let mut anchor_pos = while_anchor_pos.or_else(|| {
             if cursor > 0 {
                 Some(cursor)
@@ -3251,13 +3618,15 @@ impl TextMateTokenizer {
         // End rules such as `$` are zero-width at the logical line end. Keep
         // evaluating while frames remain so line-scoped rules close even when
         // callers pass a line without its terminating newline.
-        while (cursor < parse_text.len() || !state.frames.is_empty())
-            && steps < MAX_TOKENIZER_STEPS_PER_LINE
+        while !self.line_interrupted
+            && (cursor < parse_text.len() || !state.frames.is_empty())
+            && self.line_work.steps < MAX_TOKENIZER_STEPS_PER_LINE
         {
-            steps += 1;
+            self.line_work.steps += 1;
+            poll_steps += 1;
             // Often enough to stop a pathological line promptly, rarely
             // enough that an ordinary line doesn't notice.
-            if steps.is_multiple_of(INTERRUPT_POLL_STEPS) && interrupt() {
+            if poll_steps.is_multiple_of(INTERRUPT_POLL_STEPS) && interrupt() {
                 self.line_interrupted = true;
                 break;
             }
@@ -3267,6 +3636,8 @@ impl TextMateTokenizer {
             let candidates = loop_candidates
                 .as_ref()
                 .expect("candidate set initialized for tokenizer step");
+            // A set cut short by a limit may lack the rule that matches here.
+            self.line_degraded |= candidates.limited;
             let search = self.find_best_candidate(
                 candidates,
                 parse_text,
@@ -3276,10 +3647,7 @@ impl TextMateTokenizer {
                 Some(&suppressed_begin_rules),
             );
             self.line_degraded |= search.fallback_budget_killed;
-            fallback_steps = fallback_steps.saturating_add(search.fallback_steps);
-            if fallback_steps > MAX_FALLBACK_STEPS_PER_LINE
-                || !self.consume_fallback_call_budget(search.fallback_steps)
-            {
+            if !self.charge_line_fallback_steps(search.fallback_steps) {
                 if let Some(counters) = self.counters_mut() {
                     counters.record_fallback_budget_kill();
                 }
@@ -3403,7 +3771,7 @@ impl TextMateTokenizer {
                 parse_fingerprint,
             };
         }
-        if steps >= MAX_TOKENIZER_STEPS_PER_LINE && cursor < parse_text.len() {
+        if self.line_work.steps >= MAX_TOKENIZER_STEPS_PER_LINE && cursor < parse_text.len() {
             self.line_degraded = true;
             let stack = self.current_scope_stack_id(&state, true, None);
             self.push_token(&mut tokens, cursor..parse_text.len(), stack);
@@ -3413,7 +3781,10 @@ impl TextMateTokenizer {
         }
 
         let exit_state_id = self.intern_state(&state);
-        let tokens = if self.line_cache.is_enabled() {
+        // Per-line limits depend only on the line and its entry state, but a
+        // line the per-call budget cut short depends on the earlier lines of
+        // the call: replaying it would make output depend on history.
+        let tokens = if self.line_cache.is_enabled() && !self.line_work.call_budget_exhausted {
             let tokens: Arc<[CompactScopedToken]> = tokens.into();
             let evicted = self.line_cache.insert(
                 cache_key,
@@ -3422,6 +3793,7 @@ impl TextMateTokenizer {
                     tokens: Arc::clone(&tokens),
                     exit: exit_state_id,
                     degraded: self.line_degraded,
+                    fallback_call_steps: self.line_work.call_steps,
                 },
             );
             if evicted {
@@ -3495,6 +3867,32 @@ impl TextMateTokenizer {
         self.state_interner.len()
     }
 
+    /// Estimated heap bytes of the tables that grow with the variety of input
+    /// this tokenizer has seen: interned states, frame stacks, scope names,
+    /// templates and stacks, and the caches keyed by their identities. Those
+    /// identities must outlive every state a caller holds, so the tables are
+    /// never trimmed. Compiled matchers and the entry-bounded line cache are
+    /// not counted. Constant time.
+    pub(crate) fn retained_identity_bytes(&self) -> usize {
+        self.state_interner.retained_bytes()
+            + self.frame_stack_interner.retained_bytes()
+            + map_heap_bytes(&self.static_frame_identities)
+            + map_heap_bytes(&self.frame_node_cache)
+            + self.scope_names.retained_bytes()
+            + self.scope_templates.retained_bytes()
+            + self.scope_stacks.retained_bytes()
+            + map_heap_bytes(&self.capture_scope_templates)
+            + map_heap_bytes(&self.current_scope_stack_cache)
+            + map_heap_bytes(&self.resolved_scope_stack_cache)
+            + self.resolved_scope_stack_cache_bytes
+            + map_heap_bytes(&self.scope_chunk_cache)
+            + self.scope_chunk_cache.len() * SharedScopeChunk::HEAP_BYTES
+            + self.deep_injections.retained_bytes()
+            + map_heap_bytes(&self.candidate_cache)
+            + map_heap_bytes(&self.injection_outcome_cache)
+            + self.output_scope_table_cache.retained_bytes()
+    }
+
     pub fn set_line_cache_capacity(&mut self, capacity: usize) {
         self.line_cache.set_capacity(capacity);
     }
@@ -3520,6 +3918,9 @@ impl TextMateTokenizer {
         self.candidate_blueprint_cache.clear();
         self.current_scope_stack_cache.clear();
         self.resolved_scope_stack_cache.clear();
+        self.resolved_scope_stack_cache_bytes = 0;
+        self.scope_chunk_cache.clear();
+        self.deep_injections = DeepInjectionMatches::default();
         self.injection_outcomes.clear();
         self.injection_outcome_cache.clear();
         self.prepared_injection_outcome_ids.clear();
@@ -3718,14 +4119,40 @@ impl TextMateTokenizer {
 
     fn consume_fallback_call_budget(&mut self, steps: u64) -> bool {
         let Some(remaining) = self.fallback_call_budget_remaining.as_mut() else {
+            self.line_work.call_steps = self.line_work.call_steps.saturating_add(steps);
             return true;
         };
         if steps > *remaining {
             *remaining = 0;
+            self.line_work.call_budget_exhausted = true;
             false
         } else {
             *remaining -= steps;
+            self.line_work.call_steps = self.line_work.call_steps.saturating_add(steps);
             true
+        }
+    }
+
+    /// Charges a search's fallback steps to the line and to the call budget;
+    /// false once either limit is exceeded.
+    fn charge_line_fallback_steps(&mut self, steps: u64) -> bool {
+        self.line_work.fallback_steps = self.line_work.fallback_steps.saturating_add(steps);
+        self.line_work.fallback_steps <= self.line_work.fallback_step_limit
+            && self.consume_fallback_call_budget(steps)
+    }
+
+    /// Charges a cache hit what computing its line charged the call budget,
+    /// so a budgeted call reaches the same lines whether or not some were
+    /// cached. False when the remaining budget cannot cover it: the line is
+    /// then recomputed and cut short exactly as an uncached line would be.
+    fn charge_cached_line(&mut self, call_steps: u64) -> bool {
+        match self.fallback_call_budget_remaining.as_mut() {
+            Some(remaining) if call_steps > *remaining => false,
+            Some(remaining) => {
+                *remaining -= call_steps;
+                true
+            }
+            None => true,
         }
     }
 
@@ -3789,12 +4216,20 @@ impl TextMateTokenizer {
         }
     }
 
+    /// Checks the while condition of every open begin/while frame, outermost
+    /// first, as vscode-textmate does at each line start.
+    ///
+    /// Each condition is one step of the line's work and may poll
+    /// `interrupt`. When the step limit is reached first, the remaining
+    /// frames stay open unchecked and the line reports Degraded.
     fn apply_while_continuations(
         &mut self,
         line: &str,
         state: &mut TokenizerState,
         tokens: &mut Vec<CompactScopedToken>,
         cursor: &mut usize,
+        poll_steps: &mut usize,
+        interrupt: &mut dyn FnMut() -> bool,
     ) -> (HashSet<(GrammarId, RuleId)>, Option<usize>) {
         let mut suppressed = HashSet::new();
         if state.frames.while_frame_count() == 0 {
@@ -3809,25 +4244,33 @@ impl TextMateTokenizer {
             .last()
             .is_some_and(|frame| frame.begin_captured_eol)
             .then_some(0);
-        let mut while_frames = Vec::new();
-        state.frames.for_each(|index, frame| {
-            if frame.while_pattern.is_some() {
-                while_frames.push(index);
-            }
-        });
-        for index in while_frames {
-            let Some(frame) = state.frames.get(index).cloned() else {
-                break;
-            };
+        // One walk of the stack: frame `index` and the stack ending at it
+        // come from its node, where looking each up from the top costs the
+        // stack depth per frame.
+        let nodes = state.frames.nodes_in_order();
+        let root_stack = self.root_scope_stack_id();
+        let mut failed_at = None;
+        for (index, node) in nodes.iter().enumerate() {
+            let frame = &node.frame;
             let Some(pattern) = frame.while_pattern.clone() else {
                 continue;
             };
+            if self.line_work.steps >= MAX_TOKENIZER_STEPS_PER_LINE {
+                self.line_degraded = true;
+                break;
+            }
+            self.line_work.steps += 1;
+            *poll_steps += 1;
+            if poll_steps.is_multiple_of(INTERRUPT_POLL_STEPS) && interrupt() {
+                self.line_interrupted = true;
+                break;
+            }
             let ctx = if g_anchor == Some(*cursor) {
                 AnchorContext::continuation(*cursor)
             } else {
                 AnchorContext::line_start()
             };
-            let result = self.find_pattern(
+            let report = self.find_pattern_report(
                 &pattern,
                 frame
                     .while_pattern_id
@@ -3836,14 +4279,24 @@ impl TextMateTokenizer {
                 *cursor,
                 ctx,
             );
-            match result {
+            // While conditions spend the line's regex budget like any other
+            // search, so open frames cannot multiply a line's work.
+            let within_budget = self.charge_line_fallback_steps(report.fallback_steps);
+            if report.fallback_budget_killed {
+                // The condition is undecided: this frame and those inside it
+                // stay open, unchecked, as when the line runs out of steps.
+                self.line_degraded = true;
+                break;
+            }
+            match report.result {
                 // vscode-textmate searches for the while condition from the
                 // line position rather than anchoring it there; text it skips
                 // keeps the while rule's scopes. MDX block quotes continue on
                 // any later `>` with the unanchored `(>) ?`.
                 Some(result) => {
-                    let frame_state = state.prefix(index + 1);
-                    let stack = self.current_scope_stack_id(&frame_state, true, None);
+                    let stack = self
+                        .current_scope_stack_ids_for_stack(frame.interned_stack_id, root_stack)
+                        .active_stack_id;
                     self.push_token(tokens, *cursor..result.start, stack);
                     self.emit_match(
                         tokens,
@@ -3863,14 +4316,19 @@ impl TextMateTokenizer {
                     // rules can rely on that anchor to close at line start.
                     anchor_pos = Some(result.end);
                     g_anchor = Some(result.end);
+                    if !within_budget {
+                        // The line's regex budget is spent: the remaining
+                        // frames stay open, unchecked.
+                        self.line_degraded = true;
+                        break;
+                    }
                 }
-                _ => {
+                None => {
                     // A failed ancestor while condition also removes every
                     // child frame opened inside that continuation.
-                    let mut has_child_end = false;
-                    state.frames.for_each(|child_index, child| {
-                        has_child_end |= child_index > index && child.end_pattern.is_some();
-                    });
+                    let has_child_end = nodes[index + 1..]
+                        .iter()
+                        .any(|child| child.frame.end_pattern.is_some());
                     // A line-consuming container must not immediately reopen
                     // on its own closing delimiter after its while condition
                     // fails. Zero-width structural containers (notably YAML
@@ -3879,10 +4337,14 @@ impl TextMateTokenizer {
                     if frame.begin_captured_eol && has_child_end {
                         suppressed.insert((frame.grammar_id, frame.rule_id));
                     }
-                    state.truncate_frames(index);
+                    failed_at = Some(index);
                     break;
                 }
             }
+        }
+        drop(nodes);
+        if let Some(index) = failed_at {
+            state.truncate_frames(index);
         }
         (suppressed, anchor_pos)
     }
@@ -3891,9 +4353,8 @@ impl TextMateTokenizer {
         &self,
         state: &TokenizerState,
         injections: &InjectionOutcome,
-    ) -> Vec<Candidate> {
-        let mut candidates = Vec::new();
-        let mut order = 0usize;
+    ) -> FlattenedCandidates {
+        let mut flattening = CandidateFlattening::default();
 
         let (grammar_id, base_grammar_id, refs, end_candidate, apply_end_last) =
             if let Some(frame) = state.frames.last() {
@@ -3921,7 +4382,7 @@ impl TextMateTokenizer {
                 )
             } else {
                 let Some(grammar) = self.grammars.grammar(self.root) else {
-                    return candidates;
+                    return flattening.into();
                 };
                 (
                     self.root,
@@ -3932,51 +4393,41 @@ impl TextMateTokenizer {
                 )
             };
 
+        // One flattening spans the whole set: a target already expanded for
+        // an earlier section produced candidates that win every tie.
         for injection in &injections.left {
             self.flatten_refs(
+                &mut flattening,
                 injection.grammar_id,
                 base_grammar_id,
                 &injection.patterns,
-                None,
-                &mut candidates,
-                &mut order,
+                &None,
                 0,
             );
         }
 
         if let Some(end) = end_candidate.clone().filter(|_| !apply_end_last) {
-            candidates.push(Candidate { order, ..end });
-            order += 1;
+            flattening.push_end(end);
         }
 
-        self.flatten_refs(
-            grammar_id,
-            base_grammar_id,
-            refs,
-            None,
-            &mut candidates,
-            &mut order,
-            0,
-        );
+        self.flatten_refs(&mut flattening, grammar_id, base_grammar_id, refs, &None, 0);
 
         if let Some(end) = end_candidate.filter(|_| apply_end_last) {
-            candidates.push(Candidate { order, ..end });
-            order += 1;
+            flattening.push_end(end);
         }
 
         for injection in &injections.right {
             self.flatten_refs(
+                &mut flattening,
                 injection.grammar_id,
                 base_grammar_id,
                 &injection.patterns,
-                None,
-                &mut candidates,
-                &mut order,
+                &None,
                 0,
             );
         }
 
-        candidates
+        flattening.into()
     }
 
     /// Candidate data for one static rule depends only on the rule and the
@@ -4117,126 +4568,162 @@ impl TextMateTokenizer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Appends the candidates of `refs`, a reference list `depth` includes
+    /// below the candidate set's own patterns.
     fn flatten_refs(
         &self,
+        flattening: &mut CandidateFlattening,
         grammar_id: GrammarId,
         base_grammar_id: GrammarId,
         refs: &[RuleRef],
-        scope_prefix: Option<Arc<str>>,
-        out: &mut Vec<Candidate>,
-        order: &mut usize,
+        scope_prefix: &Option<Arc<str>>,
         depth: usize,
     ) {
-        if depth >= MAX_INCLUDE_DEPTH {
-            return;
-        }
         let Some(grammar) = self.grammars.grammar(grammar_id) else {
             return;
         };
         for rule_ref in refs {
-            match rule_ref {
-                RuleRef::Rule(rule_id) => {
-                    match self.rule_candidate_template(grammar, grammar_id, *rule_id) {
-                        None => {}
-                        Some(RuleCandidateTemplate::IncludeOnly(patterns)) => self.flatten_refs(
-                            grammar_id,
-                            base_grammar_id,
-                            &patterns,
-                            scope_prefix.clone(),
-                            out,
-                            order,
-                            depth + 1,
-                        ),
-                        Some(RuleCandidateTemplate::Candidate(rule)) => {
-                            if let CandidateKind::BeginEnd { patterns, .. }
-                            | CandidateKind::BeginWhile { patterns, .. } = &rule.kind
-                                && self.only_unavailable_includes(
-                                    grammar_id,
-                                    base_grammar_id,
-                                    patterns,
-                                )
-                            {
-                                continue;
-                            }
-                            out.push(Candidate {
-                                order: *order,
-                                base_grammar_id,
-                                scope_prefix: scope_prefix.clone(),
-                                rule,
-                            });
-                            *order += 1;
-                        }
-                    }
-                }
-                RuleRef::Repository(name) => {
-                    if let Some(rule_ref) = grammar.repository.get(name) {
-                        self.flatten_refs(
-                            grammar_id,
-                            base_grammar_id,
-                            std::slice::from_ref(rule_ref),
-                            scope_prefix.clone(),
-                            out,
-                            order,
-                            depth + 1,
-                        );
-                    }
-                }
-                RuleRef::SelfRef => {
-                    self.flatten_refs(
-                        grammar_id,
-                        base_grammar_id,
-                        &grammar.top_level,
-                        scope_prefix.clone(),
-                        out,
-                        order,
-                        depth + 1,
-                    );
-                }
-                RuleRef::BaseRef => {
-                    let Some(base) = self.grammars.grammar(base_grammar_id) else {
-                        continue;
-                    };
-                    self.flatten_refs(
-                        base_grammar_id,
-                        base_grammar_id,
-                        &base.top_level,
-                        scope_prefix.clone(),
-                        out,
-                        order,
-                        depth + 1,
-                    );
-                }
-                RuleRef::External { scope, repository } => {
-                    let Some(scope_text) = grammar.scope(*scope) else {
-                        continue;
-                    };
-                    let Some(external_id) = self.grammars.grammar_id_by_scope(scope_text) else {
-                        continue;
-                    };
-                    let Some(external) = self.grammars.grammar(external_id) else {
-                        continue;
-                    };
-                    if let Some(repository) = repository {
-                        if let Some(rule_ref) = external.repository.get(repository) {
+            if flattening.limited && flattening.is_full() {
+                return;
+            }
+            self.flatten_ref(
+                flattening,
+                grammar_id,
+                grammar,
+                base_grammar_id,
+                rule_ref,
+                scope_prefix,
+                depth,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flatten_ref(
+        &self,
+        flattening: &mut CandidateFlattening,
+        grammar_id: GrammarId,
+        grammar: &CompiledGrammar,
+        base_grammar_id: GrammarId,
+        rule_ref: &RuleRef,
+        scope_prefix: &Option<Arc<str>>,
+        depth: usize,
+    ) {
+        let key = |grammar_id, target| FlattenKey {
+            grammar_id,
+            base_grammar_id,
+            target,
+        };
+        match rule_ref {
+            RuleRef::Rule(rule_id) => {
+                let target = key(grammar_id, FlattenTarget::rule(*rule_id));
+                match self.rule_candidate_template(grammar, grammar_id, *rule_id) {
+                    None => {}
+                    Some(RuleCandidateTemplate::IncludeOnly(patterns)) => {
+                        if !patterns.is_empty() && flattening.enter(target, scope_prefix, depth + 1)
+                        {
                             self.flatten_refs(
-                                external_id,
+                                flattening,
+                                grammar_id,
                                 base_grammar_id,
-                                std::slice::from_ref(rule_ref),
-                                None,
-                                out,
-                                order,
+                                &patterns,
+                                scope_prefix,
                                 depth + 1,
                             );
                         }
-                    } else {
+                    }
+                    Some(RuleCandidateTemplate::Candidate(rule)) => {
+                        if !flattening.enter(target, scope_prefix, depth) {
+                            return;
+                        }
+                        if let CandidateKind::BeginEnd { patterns, .. }
+                        | CandidateKind::BeginWhile { patterns, .. } = &rule.kind
+                        {
+                            match self.container_availability(grammar_id, base_grammar_id, patterns)
+                            {
+                                IncludeAvailability::Available => {}
+                                IncludeAvailability::Unavailable => return,
+                                // Kept: dropping a whole container on an
+                                // unfinished search loses more than it saves.
+                                IncludeAvailability::Limited { .. } => flattening.limited = true,
+                            }
+                        }
+                        flattening.push(base_grammar_id, scope_prefix.clone(), rule);
+                    }
+                }
+            }
+            RuleRef::Repository(name) => self.flatten_repository(
+                flattening,
+                grammar_id,
+                grammar,
+                base_grammar_id,
+                name,
+                scope_prefix,
+                depth,
+            ),
+            RuleRef::SelfRef => {
+                let target = key(grammar_id, FlattenTarget::TOP_LEVEL);
+                if flattening.enter(target, scope_prefix, depth + 1) {
+                    self.flatten_refs(
+                        flattening,
+                        grammar_id,
+                        base_grammar_id,
+                        &grammar.top_level,
+                        scope_prefix,
+                        depth + 1,
+                    );
+                }
+            }
+            RuleRef::BaseRef => {
+                let Some(base) = self.grammars.grammar(base_grammar_id) else {
+                    return;
+                };
+                let target = key(base_grammar_id, FlattenTarget::TOP_LEVEL);
+                if flattening.enter(target, scope_prefix, depth + 1) {
+                    self.flatten_refs(
+                        flattening,
+                        base_grammar_id,
+                        base_grammar_id,
+                        &base.top_level,
+                        scope_prefix,
+                        depth + 1,
+                    );
+                }
+            }
+            RuleRef::External { scope, repository } => {
+                let Some(scope_text) = grammar.scope(*scope) else {
+                    return;
+                };
+                let Some(external_id) = self.grammars.grammar_id_by_scope(scope_text) else {
+                    return;
+                };
+                let Some(external) = self.grammars.grammar(external_id) else {
+                    return;
+                };
+                // An external include drops the scope prefix.
+                if let Some(repository) = repository {
+                    self.flatten_repository(
+                        flattening,
+                        external_id,
+                        external,
+                        base_grammar_id,
+                        repository,
+                        &None,
+                        depth,
+                    );
+                } else {
+                    let target = FlattenKey {
+                        grammar_id: external_id,
+                        base_grammar_id,
+                        target: FlattenTarget::TOP_LEVEL,
+                    };
+                    if flattening.enter(target, &None, depth + 1) {
                         self.flatten_refs(
+                            flattening,
                             external_id,
                             base_grammar_id,
                             &external.top_level,
-                            None,
-                            out,
-                            order,
+                            &None,
                             depth + 1,
                         );
                     }
@@ -4245,98 +4732,184 @@ impl TextMateTokenizer {
         }
     }
 
-    fn only_unavailable_includes(
+    /// Expands repository entry `name` of `grammar`. Naming a rule does not
+    /// nest it: only the rule's own children are one include deeper, so a
+    /// chain of repository includes costs one level per link.
+    #[allow(clippy::too_many_arguments)]
+    fn flatten_repository(
+        &self,
+        flattening: &mut CandidateFlattening,
+        grammar_id: GrammarId,
+        grammar: &CompiledGrammar,
+        base_grammar_id: GrammarId,
+        name: &str,
+        scope_prefix: &Option<Arc<str>>,
+        depth: usize,
+    ) {
+        let Some(entry) = grammar.repository.get(name) else {
+            return;
+        };
+        let depth = if matches!(entry, RuleRef::Rule(_)) {
+            depth
+        } else {
+            depth + 1
+        };
+        let target = FlattenKey {
+            grammar_id,
+            base_grammar_id,
+            target: FlattenTarget::repository(entry),
+        };
+        if flattening.enter(target, scope_prefix, depth) {
+            self.flatten_ref(
+                flattening,
+                grammar_id,
+                grammar,
+                base_grammar_id,
+                entry,
+                scope_prefix,
+                depth,
+            );
+        }
+    }
+
+    /// Whether a begin/end or begin/while rule with child `refs` survives
+    /// compilation (see `refs_availability`).
+    fn container_availability(
         &self,
         grammar_id: GrammarId,
         base_grammar_id: GrammarId,
         refs: &[RuleRef],
-    ) -> bool {
-        !refs.is_empty()
-            && !self.refs_have_available_rule(
-                grammar_id,
-                base_grammar_id,
-                refs,
-                &mut hashing::fast_set(),
-                0,
-            )
+    ) -> IncludeAvailability {
+        if refs.is_empty() {
+            return IncludeAvailability::Available;
+        }
+        self.refs_availability(
+            grammar_id,
+            base_grammar_id,
+            refs,
+            &mut hashing::fast_set(),
+            0,
+        )
     }
 
-    fn refs_have_available_rule(
+    fn cached_include_availability(
+        &self,
+        key: &IncludeAvailabilityNode,
+        depth: usize,
+    ) -> Option<IncludeAvailability> {
+        match self.include_availability_cache.borrow().get(key).copied()? {
+            IncludeAvailability::Limited { depth: limited } if depth < usize::from(limited) => None,
+            cached => Some(cached),
+        }
+    }
+
+    /// Whether `refs`, a reference list `depth` includes deep, reach a rule
+    /// that vscode-textmate keeps in a compiled pattern list.
+    fn refs_availability(
         &self,
         grammar_id: GrammarId,
         base_grammar_id: GrammarId,
         refs: &[RuleRef],
         visiting: &mut FastSet<IncludeAvailabilityNode>,
         depth: usize,
-    ) -> bool {
+    ) -> IncludeAvailability {
+        if refs.is_empty() {
+            return IncludeAvailability::Unavailable;
+        }
         if depth >= MAX_INCLUDE_DEPTH {
-            return false;
+            return IncludeAvailability::limited(depth);
         }
         let Some(grammar) = self.grammars.grammar(grammar_id) else {
-            return false;
+            return IncludeAvailability::Unavailable;
         };
-        refs.iter().any(|rule_ref| match rule_ref {
+        let mut limited = false;
+        for rule_ref in refs {
+            match self.ref_availability(
+                grammar_id,
+                grammar,
+                base_grammar_id,
+                rule_ref,
+                visiting,
+                depth,
+            ) {
+                IncludeAvailability::Available => return IncludeAvailability::Available,
+                IncludeAvailability::Unavailable => {}
+                IncludeAvailability::Limited { .. } => limited = true,
+            }
+        }
+        if limited {
+            IncludeAvailability::limited(depth)
+        } else {
+            IncludeAvailability::Unavailable
+        }
+    }
+
+    fn ref_availability(
+        &self,
+        grammar_id: GrammarId,
+        grammar: &CompiledGrammar,
+        base_grammar_id: GrammarId,
+        rule_ref: &RuleRef,
+        visiting: &mut FastSet<IncludeAvailabilityNode>,
+        depth: usize,
+    ) -> IncludeAvailability {
+        match rule_ref {
             RuleRef::Rule(rule_id) => {
                 let key = IncludeAvailabilityNode::Rule(grammar_id, base_grammar_id, *rule_id);
-                let cached = self.include_availability_cache.borrow().get(&key).copied();
-                if let Some(available) = cached {
-                    available
-                } else if !visiting.insert(key.clone()) {
-                    true
-                } else {
-                    let available = grammar.rule(*rule_id).is_some_and(|rule| match &rule.body {
-                        RuleBody::Match { .. } => true,
+                if let Some(available) = self.cached_include_availability(&key, depth) {
+                    return available;
+                }
+                if !visiting.insert(key.clone()) {
+                    return IncludeAvailability::Available;
+                }
+                let available = match grammar.rule(*rule_id).map(|rule| &rule.body) {
+                    None => IncludeAvailability::Unavailable,
+                    Some(RuleBody::Match { .. }) => IncludeAvailability::Available,
+                    Some(
                         RuleBody::BeginEnd { patterns, .. }
                         | RuleBody::BeginWhile { patterns, .. }
-                        | RuleBody::IncludeOnly { patterns } => {
-                            let repository_context = self
-                                .rule_repository_contexts
-                                .get(grammar_id, *rule_id)
-                                .map(Arc::as_ref);
-                            let patterns = contextualize_refs(patterns, repository_context);
-                            // vscode-textmate drops a compiled container only when
-                            // it had raw children but every child was omitted from
-                            // the compiled pattern list. A genuinely empty
-                            // container is retained.
-                            patterns.is_empty()
-                                || self.refs_have_available_rule(
-                                    grammar_id,
-                                    base_grammar_id,
-                                    &patterns,
-                                    visiting,
-                                    depth + 1,
-                                )
+                        | RuleBody::IncludeOnly { patterns },
+                    ) => {
+                        let repository_context = self
+                            .rule_repository_contexts
+                            .get(grammar_id, *rule_id)
+                            .map(Arc::as_ref);
+                        let patterns = contextualize_refs(patterns, repository_context);
+                        // vscode-textmate drops a compiled container only when
+                        // it had raw children but every child was omitted from
+                        // the compiled pattern list. A genuinely empty
+                        // container is retained.
+                        if patterns.is_empty() {
+                            IncludeAvailability::Available
+                        } else {
+                            self.refs_availability(
+                                grammar_id,
+                                base_grammar_id,
+                                &patterns,
+                                visiting,
+                                depth + 1,
+                            )
                         }
-                    });
-                    visiting.remove(&key);
-                    self.include_availability_cache
-                        .borrow_mut()
-                        .insert(key, available);
-                    available
-                }
+                    }
+                };
+                visiting.remove(&key);
+                self.record_include_availability(key, available, depth)
             }
-            RuleRef::Repository(name) => self.repository_has_available_rule(
-                grammar_id,
-                base_grammar_id,
-                name,
-                visiting,
-                depth + 1,
-            ),
+            RuleRef::Repository(name) => {
+                self.repository_availability(grammar_id, base_grammar_id, name, visiting, depth)
+            }
             RuleRef::SelfRef => {
-                self.top_level_has_available_rule(grammar_id, base_grammar_id, visiting, depth + 1)
+                self.top_level_availability(grammar_id, base_grammar_id, visiting, depth + 1)
             }
-            RuleRef::BaseRef => self.top_level_has_available_rule(
-                base_grammar_id,
-                base_grammar_id,
-                visiting,
-                depth + 1,
-            ),
+            RuleRef::BaseRef => {
+                self.top_level_availability(base_grammar_id, base_grammar_id, visiting, depth + 1)
+            }
             RuleRef::External { scope, repository } => {
                 let Some(external_id) = grammar
                     .scope(*scope)
                     .and_then(|scope| self.grammars.grammar_id_by_scope(scope))
                 else {
-                    return false;
+                    return IncludeAvailability::Unavailable;
                 };
                 if repository.is_none()
                     && let Some(available) =
@@ -4345,17 +4918,17 @@ impl TextMateTokenizer {
                     return available;
                 }
                 if self.grammars.grammar(external_id).is_none() {
-                    return false;
+                    return IncludeAvailability::Unavailable;
                 }
                 match repository {
-                    Some(repository) => self.repository_has_available_rule(
+                    Some(repository) => self.repository_availability(
                         external_id,
                         base_grammar_id,
                         repository,
                         visiting,
-                        depth + 1,
+                        depth,
                     ),
-                    None => self.top_level_has_available_rule(
+                    None => self.top_level_availability(
                         external_id,
                         base_grammar_id,
                         visiting,
@@ -4363,22 +4936,40 @@ impl TextMateTokenizer {
                     ),
                 }
             }
-        })
+        }
     }
 
-    /// Answers `top_level_has_available_rule` for a member not decoded yet
-    /// from its recorded proof, recording the same cache entries.
+    /// Caches `available`, found by a search from `depth`, and returns it.
+    fn record_include_availability(
+        &self,
+        key: IncludeAvailabilityNode,
+        available: IncludeAvailability,
+        depth: usize,
+    ) -> IncludeAvailability {
+        let available = match available {
+            IncludeAvailability::Limited { .. } => IncludeAvailability::limited(depth),
+            available => available,
+        };
+        self.include_availability_cache
+            .borrow_mut()
+            .insert(key, available);
+        available
+    }
+
+    /// Answers `top_level_availability` for a member not decoded yet from
+    /// its recorded proof, recording the same cache entries.
     ///
     /// Each proof step is the first reference at its level and resolves to
     /// `true`, so the full search would visit exactly these nodes. Its depth
-    /// checks run at `depth` through `depth + steps - 1`; deeper searches keep
-    /// the full path so the depth cutoff stays identical.
+    /// checks run at `depth` through `depth + steps - 1` at most (a step
+    /// naming a repository rule adds no level); deeper searches keep the full
+    /// path so the depth cutoff stays identical.
     fn undecoded_top_level_available(
         &self,
         grammar_id: GrammarId,
         base_grammar_id: GrammarId,
         depth: usize,
-    ) -> Option<bool> {
+    ) -> Option<IncludeAvailability> {
         let steps = self.grammars.undecoded_top_level_availability(grammar_id)?;
         if depth.saturating_add(steps.len()) >= MAX_INCLUDE_DEPTH {
             return None;
@@ -4386,7 +4977,7 @@ impl TextMateTokenizer {
         let mut cache = self.include_availability_cache.borrow_mut();
         cache.insert(
             IncludeAvailabilityNode::TopLevel(grammar_id, base_grammar_id),
-            true,
+            IncludeAvailability::Available,
         );
         for step in steps {
             let node = match step {
@@ -4399,80 +4990,88 @@ impl TextMateTokenizer {
                     self.include_repository_names.borrow_mut().intern(name).0,
                 ),
             };
-            cache.insert(node, true);
+            cache.insert(node, IncludeAvailability::Available);
         }
-        Some(true)
+        Some(IncludeAvailability::Available)
     }
 
-    fn repository_has_available_rule(
+    /// Availability of repository entry `repository`, named from a reference
+    /// list `depth` includes deep. As in `flatten_repository`, naming a rule
+    /// adds no level.
+    fn repository_availability(
         &self,
         grammar_id: GrammarId,
         base_grammar_id: GrammarId,
         repository: &str,
         visiting: &mut FastSet<IncludeAvailabilityNode>,
         depth: usize,
-    ) -> bool {
+    ) -> IncludeAvailability {
         let repository_id = self
             .include_repository_names
             .borrow_mut()
             .intern(repository)
             .0;
         let key = IncludeAvailabilityNode::Repository(grammar_id, base_grammar_id, repository_id);
-        if let Some(available) = self.include_availability_cache.borrow().get(&key) {
-            return *available;
+        if let Some(available) = self.cached_include_availability(&key, depth) {
+            return available;
         }
         if !visiting.insert(key.clone()) {
-            return true;
+            return IncludeAvailability::Available;
         }
-        let available = self
+        let entry = self
             .grammars
             .grammar(grammar_id)
-            .and_then(|grammar| grammar.repository.get(repository))
-            .is_some_and(|rule_ref| {
-                self.refs_have_available_rule(
+            .and_then(|grammar| grammar.repository.get(repository));
+        let available = match entry {
+            None => IncludeAvailability::Unavailable,
+            Some(entry) => {
+                let entry_depth = if matches!(entry, RuleRef::Rule(_)) {
+                    depth
+                } else {
+                    depth + 1
+                };
+                self.refs_availability(
                     grammar_id,
                     base_grammar_id,
-                    std::slice::from_ref(rule_ref),
+                    std::slice::from_ref(entry),
                     visiting,
-                    depth,
+                    entry_depth,
                 )
-            });
+            }
+        };
         visiting.remove(&key);
-        self.include_availability_cache
-            .borrow_mut()
-            .insert(key, available);
-        available
+        self.record_include_availability(key, available, depth)
     }
 
-    fn top_level_has_available_rule(
+    /// Availability of a grammar's top-level patterns, a reference list
+    /// `depth` includes deep.
+    fn top_level_availability(
         &self,
         grammar_id: GrammarId,
         base_grammar_id: GrammarId,
         visiting: &mut FastSet<IncludeAvailabilityNode>,
         depth: usize,
-    ) -> bool {
+    ) -> IncludeAvailability {
         let key = IncludeAvailabilityNode::TopLevel(grammar_id, base_grammar_id);
-        if let Some(available) = self.include_availability_cache.borrow().get(&key) {
-            return *available;
+        if let Some(available) = self.cached_include_availability(&key, depth) {
+            return available;
         }
         if !visiting.insert(key.clone()) {
-            return true;
+            return IncludeAvailability::Available;
         }
-        let available = self.grammars.grammar(grammar_id).is_some_and(|grammar| {
-            grammar.top_level.is_empty()
-                || self.refs_have_available_rule(
-                    grammar_id,
-                    base_grammar_id,
-                    &grammar.top_level,
-                    visiting,
-                    depth,
-                )
-        });
+        let available = match self.grammars.grammar(grammar_id) {
+            None => IncludeAvailability::Unavailable,
+            Some(grammar) if grammar.top_level.is_empty() => IncludeAvailability::Available,
+            Some(grammar) => self.refs_availability(
+                grammar_id,
+                base_grammar_id,
+                &grammar.top_level,
+                visiting,
+                depth,
+            ),
+        };
         visiting.remove(&key);
-        self.include_availability_cache
-            .borrow_mut()
-            .insert(key, available);
-        available
+        self.record_include_availability(key, available, depth)
     }
 
     fn injection_outcome(
@@ -4502,7 +5101,13 @@ impl TextMateTokenizer {
                 }
             }
         }
-        let outcome = InjectionOutcome { left, right };
+        self.intern_injection_outcome(InjectionOutcome { left, right })
+    }
+
+    fn intern_injection_outcome(
+        &mut self,
+        outcome: InjectionOutcome,
+    ) -> (InjectionOutcomeId, Arc<InjectionOutcome>) {
         if self.injection_outcomes.len() >= MAX_INJECTION_OUTCOMES
             && !self.injection_outcomes.contains(&outcome)
         {
@@ -4568,8 +5173,7 @@ impl TextMateTokenizer {
                     // on the (possibly deep) resolved scope stack.
                     self.injection_outcome(&[])
                 } else {
-                    let stack = self.resolve_scope_stack_cached(active_stack_id);
-                    self.injection_outcome(stack.shared_names())
+                    self.injection_outcome_for_stack(active_stack_id)
                 };
                 if self.injection_outcome_cache.len() >= MAX_SCOPE_STACK_CACHE_ENTRIES {
                     self.injection_outcome_cache.clear();
@@ -4605,7 +5209,7 @@ impl TextMateTokenizer {
         source: CandidateSourceKey,
         injection_outcome_id: InjectionOutcomeId,
         injection_outcome: &Arc<InjectionOutcome>,
-        candidates: impl FnOnce(&mut Self) -> Vec<Candidate>,
+        candidates: impl FnOnce(&mut Self) -> FlattenedCandidates,
     ) -> BoundCandidateBlueprint {
         let blueprint_key = CandidateBlueprintKey {
             source,
@@ -4700,7 +5304,7 @@ impl TextMateTokenizer {
 
     fn build_shareable_candidate_blueprint(
         &mut self,
-        candidates: Vec<Candidate>,
+        candidates: FlattenedCandidates,
     ) -> (Arc<CandidateBlueprint>, bool) {
         let generation = self.unprepared_static_matcher_generation;
         let blueprint = Arc::new(self.build_candidate_blueprint(candidates));
@@ -4710,7 +5314,11 @@ impl TextMateTokenizer {
         )
     }
 
-    fn build_candidate_blueprint(&mut self, candidates: Vec<Candidate>) -> CandidateBlueprint {
+    fn build_candidate_blueprint(&mut self, flattened: FlattenedCandidates) -> CandidateBlueprint {
+        let FlattenedCandidates {
+            candidates,
+            limited,
+        } = flattened;
         let mut matchers = Vec::with_capacity(candidates.len());
         for candidate in &candidates {
             let matcher = if let Some((grammar_id, pattern_id)) = candidate.pattern_id {
@@ -4736,6 +5344,7 @@ impl TextMateTokenizer {
             candidates,
             matchers,
             pattern_set_search,
+            limited,
         }
     }
 
@@ -5013,13 +5622,67 @@ impl TextMateTokenizer {
         let mut fallback_steps = 0u64;
 
         let suppression_active = suppressed_begin_rules.is_some_and(|rules| !rules.is_empty());
-        let unified_search_active = !suppression_active && !self.counters_enabled;
+        // Diagnostics only observe this search: it must select, charge, and
+        // degrade exactly as it does with counters off.
+        let unified_search_active = !suppression_active;
         let ctx = scan_anchor_context(from, is_first_line, anchor_pos);
+        // One budget for the whole search. A search can spend no more than
+        // the line or the call has left; its steps then count against both
+        // like any other regex work.
+        let search_limit = self.fallback_call_budget_remaining.unwrap_or(u64::MAX).min(
+            self.line_work
+                .fallback_step_limit
+                .saturating_sub(self.line_work.fallback_steps),
+        );
         if unified_search_active && let Some(pattern_set) = &candidate_set.pattern_set_search {
-            let (set_match, set_budget_killed) =
-                pattern_set.find_with_context_and_scratch(line, from, ctx, &mut self.regex_scratch);
-            fallback_budget_killed |= set_budget_killed;
-            if let Some((pattern_index, set_result)) = set_match
+            let mut budget = super::regex::backtrack::StepBudget::new(
+                usize::try_from(search_limit).unwrap_or(usize::MAX),
+            );
+            let start = self.hot_counters_enabled.then(Instant::now);
+            let search = pattern_set.find_with_context_and_scratch(
+                line,
+                from,
+                ctx,
+                &mut self.regex_scratch,
+                &mut budget,
+            );
+            let steps = budget.used();
+            fallback_budget_killed |= search.budget_killed;
+            fallback_steps = fallback_steps.saturating_add(steps as u64);
+            if let Some(counters) = self.counters_mut() {
+                counters.regex_dfa_attempts = counters
+                    .regex_dfa_attempts
+                    .saturating_add(u64::from(search.native_attempts));
+                counters.regex_fallback_attempts = counters
+                    .regex_fallback_attempts
+                    .saturating_add(u64::from(search.vm_attempts));
+                if steps > 0 {
+                    counters.record_fallback_steps(steps);
+                }
+                if search.budget_killed {
+                    counters.record_fallback_budget_kill();
+                }
+            }
+            // Attribute a kill to the entry that hit its limit, so hotspots
+            // still name the pathological pattern.
+            if self.counters_enabled
+                && let Some(killed) = search.killed_entry
+                && let Some(candidate) = candidate_set.candidates.get(killed)
+            {
+                let elapsed_micros = start.map_or(0, |start| start.elapsed().as_micros() as u64);
+                let engine = candidate_set.matchers[killed].matcher().engine_name();
+                self.record_pattern_hotspot(
+                    &candidate.pattern,
+                    candidate.pattern_id,
+                    engine,
+                    elapsed_micros,
+                    false,
+                    steps as u64,
+                    true,
+                    None,
+                );
+            }
+            if let Some((pattern_index, set_result)) = search.found
                 && pattern_index < candidate_set.candidates.len()
                 && set_result.start >= from
                 && set_result.end <= line.len()
@@ -5032,6 +5695,11 @@ impl TextMateTokenizer {
                     !rules.is_empty() && candidate_is_suppressed(candidate, rules)
                 }) {
                     continue;
+                }
+                if fallback_steps > 0 && fallback_steps >= search_limit {
+                    // Out of budget before the ordered search could finish.
+                    fallback_budget_killed = true;
+                    break;
                 }
                 if let Some((best_index, best_result)) = &best
                     && best_result.start == from
@@ -5446,7 +6114,6 @@ impl TextMateTokenizer {
                         },
                         cached,
                         &mut self.frame_stack_interner,
-                        Some(&mut self.frame_edge_cache),
                     );
                     if static_frame && cached.is_none() {
                         self.static_frame_identities.insert(identity_key, identity);
@@ -5578,7 +6245,6 @@ impl TextMateTokenizer {
                         },
                         cached,
                         &mut self.frame_stack_interner,
-                        Some(&mut self.frame_edge_cache),
                     );
                     if static_frame && cached.is_none() {
                         self.static_frame_identities.insert(identity_key, identity);
@@ -5799,8 +6465,45 @@ impl TextMateTokenizer {
         }
     }
 
+    /// Retokenizes `range` with `patterns` (a capture's patterns, or a
+    /// begin/while rule's patterns over its begin match).
+    ///
+    /// Matches found here can retokenize their own captures, so this nests.
+    /// Every level charges the line's steps; past
+    /// `MAX_CAPTURE_DEPTH` levels the range keeps `base_stack` and the line
+    /// reports Degraded. vscode-textmate recurses without a bound and
+    /// overflows its stack on self-including captures.
     #[allow(clippy::too_many_arguments)]
     fn tokenize_inline_patterns(
+        &mut self,
+        tokens: &mut Vec<CompactScopedToken>,
+        line: &str,
+        range: Range<usize>,
+        grammar_id: GrammarId,
+        base_stack: ScopeStackId,
+        patterns: &[RuleRef],
+        compound_patterns: bool,
+    ) {
+        if self.line_work.capture_depth >= MAX_CAPTURE_DEPTH {
+            self.line_degraded = true;
+            self.push_token(tokens, range, base_stack);
+            return;
+        }
+        self.line_work.capture_depth += 1;
+        self.tokenize_inline_patterns_nested(
+            tokens,
+            line,
+            range,
+            grammar_id,
+            base_stack,
+            patterns,
+            compound_patterns,
+        );
+        self.line_work.capture_depth -= 1;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tokenize_inline_patterns_nested(
         &mut self,
         tokens: &mut Vec<CompactScopedToken>,
         line: &str,
@@ -5814,8 +6517,6 @@ impl TextMateTokenizer {
         let mut state = TokenizerState::default();
         let mut local_candidate_cache = HashMap::<TokenizerState, Arc<CandidateSet>>::new();
         let mut cursor = range.start;
-        let mut steps = 0usize;
-        let mut fallback_steps = 0u64;
         // vscode-textmate starts capture retokenization without a `\G`
         // anchor; the capture start is not a search anchor.
         let mut anchor_pos = None;
@@ -5825,8 +6526,8 @@ impl TextMateTokenizer {
         // the original prefix, but do not let a greedy child consume text
         // after the capture (for example the closing `]` after a TOML key).
         let scan_line = line.get(..range.end).unwrap_or(line);
-        while cursor < range.end && steps < MAX_TOKENIZER_STEPS_PER_LINE {
-            steps += 1;
+        while cursor < range.end && self.line_work.steps < MAX_TOKENIZER_STEPS_PER_LINE {
+            self.line_work.steps += 1;
             let candidate_set = if let Some(cached) = local_candidate_cache.get(&state) {
                 cached.clone()
             } else {
@@ -5855,18 +6556,16 @@ impl TextMateTokenizer {
                             injection_outcome_id,
                             &injection_outcome,
                             |tokenizer| {
-                                let mut candidates = Vec::new();
-                                let mut order = 0usize;
+                                let mut flattening = CandidateFlattening::default();
                                 tokenizer.flatten_refs(
+                                    &mut flattening,
                                     grammar_id,
                                     grammar_id,
                                     patterns,
-                                    None,
-                                    &mut candidates,
-                                    &mut order,
+                                    &None,
                                     0,
                                 );
-                                candidates
+                                flattening.into()
                             },
                         );
                         CandidateSet {
@@ -5880,9 +6579,7 @@ impl TextMateTokenizer {
                             if self.injection_selectors.is_empty() {
                                 self.injection_outcome(&[])
                             } else {
-                                let active_scopes =
-                                    self.resolve_scope_stack_cached(stacks.active_stack_id);
-                                self.injection_outcome(active_scopes.shared_names())
+                                self.injection_outcome_for_stack(stacks.active_stack_id)
                             };
                         let source = CandidateSourceKey::for_state(self.root, &state);
                         let blueprint = self.candidate_blueprint(
@@ -5911,6 +6608,7 @@ impl TextMateTokenizer {
                 local_candidate_cache.insert(state.clone(), candidate_set.clone());
                 candidate_set
             };
+            self.line_degraded |= candidate_set.limited;
             if candidate_set.candidates.is_empty() {
                 self.push_token(tokens, cursor..range.end, candidate_set.active_stack_id);
                 return;
@@ -5924,10 +6622,7 @@ impl TextMateTokenizer {
                 None,
             );
             self.line_degraded |= search.fallback_budget_killed;
-            fallback_steps = fallback_steps.saturating_add(search.fallback_steps);
-            if fallback_steps > MAX_FALLBACK_STEPS_PER_LINE
-                || !self.consume_fallback_call_budget(search.fallback_steps)
-            {
+            if !self.charge_line_fallback_steps(search.fallback_steps) {
                 if let Some(counters) = self.counters_mut() {
                     counters.record_fallback_budget_kill();
                 }
@@ -6133,24 +6828,187 @@ impl TextMateTokenizer {
         if let Some(scopes) = self.resolved_scope_stack_cache.get(&stack).cloned() {
             return scopes;
         }
-        if self.resolved_scope_stack_cache.len() >= MAX_SCOPE_STACK_CACHE_ENTRIES {
-            self.resolved_scope_stack_cache.clear();
-        }
-        self.scope_stacks
-            .resolve_ids_into(stack, &mut self.scope_resolution_scratch);
-        let scopes = self
-            .scope_resolution_scratch
+        // Copy only the levels after the last chunk boundary; the levels
+        // before it are shared, so a line that opens many frames costs one
+        // run per token rather than its full depth.
+        let mut ids = std::mem::take(&mut self.scope_resolution_scratch);
+        ids.clear();
+        let boundary = self.scope_stacks.run_ids_into(stack, false, &mut ids);
+        let parent = self.shared_scope_chunk(boundary);
+        let names = ids
             .iter()
+            .rev()
             .map(|scope| {
                 self.scope_names
                     .get_arc(*scope)
                     .expect("scope-stack IDs come from the scope interner")
             })
-            .collect::<Arc<[Arc<str>]>>();
-        let scopes = Arc::new(ScopeStorage::Shared(scopes));
+            .collect::<Box<[Arc<str>]>>();
+        self.scope_resolution_scratch = ids;
+        let scopes = Arc::new(ScopeStorage::Shared(SharedScopePath::new(parent, names)));
+        let bytes = resolved_scope_storage_bytes(scopes.shared_path().run_heap_bytes());
+        if self.resolved_scope_stack_cache.len() >= MAX_SCOPE_STACK_CACHE_ENTRIES
+            || self.resolved_scope_stack_cache_bytes + bytes > MAX_SCOPE_STACK_CACHE_BYTES
+        {
+            self.resolved_scope_stack_cache.clear();
+            self.resolved_scope_stack_cache_bytes = 0;
+        }
         self.resolved_scope_stack_cache
             .insert(stack, Arc::clone(&scopes));
+        self.resolved_scope_stack_cache_bytes += bytes;
         scopes
+    }
+
+    /// The shared chunk ending at `boundary`, a stack whose depth is a
+    /// multiple of `SCOPE_PATH_CHUNK_LEN`, or `None` for the empty stack.
+    /// Missing chunks are built outermost first, each from its own
+    /// `SCOPE_PATH_CHUNK_LEN` levels.
+    fn shared_scope_chunk(&mut self, boundary: ScopeStackId) -> Option<Arc<SharedScopeChunk>> {
+        let empty = self.scope_stacks.empty();
+        let mut ids = Vec::new();
+        let mut missing = Vec::new();
+        let mut cursor = boundary;
+        let mut parent = None;
+        while cursor != empty {
+            if let Some(chunk) = self.scope_chunk_cache.get(&cursor) {
+                parent = Some(Arc::clone(chunk));
+                break;
+            }
+            missing.push((cursor, ids.len()));
+            cursor = self.scope_stacks.run_ids_into(cursor, true, &mut ids);
+        }
+        if missing.is_empty() {
+            return parent;
+        }
+        // The bound grows with the deepest path so that one path longer than
+        // the byte bound is not rebuilt on every new chunk; a clear then
+        // follows at least as many insertions as a rebuild costs.
+        let path_chunks = missing.len() + parent.as_deref().map_or(0, SharedScopeChunk::chunks);
+        let max_chunks =
+            (MAX_SCOPE_STACK_CACHE_BYTES / SharedScopeChunk::HEAP_BYTES).max(2 * path_chunks);
+        if self.scope_chunk_cache.len() + missing.len() > max_chunks {
+            // Chunks stay alive through the paths that hold them; the cache
+            // only finds them again.
+            self.scope_chunk_cache.clear();
+        }
+        let mut end = ids.len();
+        for (stack, start) in missing.into_iter().rev() {
+            let names = ids[start..end]
+                .iter()
+                .rev()
+                .map(|scope| {
+                    self.scope_names
+                        .get_arc(*scope)
+                        .expect("scope-stack IDs come from the scope interner")
+                })
+                .collect::<Box<[Arc<str>]>>();
+            end = start;
+            let chunk = Arc::new(SharedScopeChunk::new(parent, names));
+            self.scope_chunk_cache.insert(stack, Arc::clone(&chunk));
+            parent = Some(chunk);
+        }
+        parent
+    }
+
+    /// The injection outcome for `stack`. A stack within one chunk is matched
+    /// directly. Matching a deeper stack directly would cost its depth for
+    /// every new stack, so a line opening many frames would cost the square
+    /// of its depth. Instead, each selector path's greedy match progress is
+    /// carried from the stack's chunk boundary over at most one chunk of
+    /// levels, and the outcome, which depends only on which paths match, is
+    /// matched against a whole stack once per distinct set of matching paths.
+    fn injection_outcome_for_stack(
+        &mut self,
+        stack: ScopeStackId,
+    ) -> (InjectionOutcomeId, Arc<InjectionOutcome>) {
+        let mut ids = std::mem::take(&mut self.scope_resolution_scratch);
+        ids.clear();
+        let boundary = self.scope_stacks.run_ids_into(stack, false, &mut ids);
+        if boundary == self.scope_stacks.empty() {
+            let names = self.scope_names_of(ids.iter().rev());
+            self.scope_resolution_scratch = ids;
+            return self.injection_outcome(&names);
+        }
+        if self.deep_injections.paths.is_none() {
+            self.deep_injections.paths = Some(injection_selector_paths(&self.injection_selectors));
+        }
+        let mut progress = self.injection_path_progress(boundary).to_vec();
+        let paths = self.deep_injections.paths.as_deref().unwrap_or_default();
+        for scope in ids.iter().rev() {
+            let name = self.scope_names.get(*scope).unwrap_or_default();
+            advance_injection_paths(paths, &mut progress, name);
+        }
+        self.scope_resolution_scratch = ids;
+        let matched = matched_injection_paths(paths, &progress);
+        if let Some(outcome) = self.deep_injections.outcomes.get(&matched) {
+            let outcome = InjectionOutcome::clone(outcome);
+            return self.intern_injection_outcome(outcome);
+        }
+        let mut ids = std::mem::take(&mut self.scope_resolution_scratch);
+        self.scope_stacks.resolve_ids_into(stack, &mut ids);
+        let names = self.scope_names_of(ids.iter());
+        self.scope_resolution_scratch = ids;
+        let (id, outcome) = self.injection_outcome(&names);
+        if self.deep_injections.outcomes.len() >= MAX_INJECTION_OUTCOMES {
+            self.deep_injections.outcomes.clear();
+        }
+        self.deep_injections
+            .outcomes
+            .insert(matched, Arc::clone(&outcome));
+        (id, outcome)
+    }
+
+    fn scope_names_of<'a>(&self, ids: impl Iterator<Item = &'a ScopeId>) -> Vec<Arc<str>> {
+        ids.map(|scope| {
+            self.scope_names
+                .get_arc(*scope)
+                .expect("scope-stack IDs come from the scope interner")
+        })
+        .collect()
+    }
+
+    /// Greedy match progress of every injection selector path over the
+    /// levels of `boundary`, a stack whose depth is a multiple of
+    /// `SCOPE_PATH_CHUNK_LEN`. Missing boundaries are filled outermost first,
+    /// each from its own `SCOPE_PATH_CHUNK_LEN` levels.
+    fn injection_path_progress(&mut self, boundary: ScopeStackId) -> Arc<[u32]> {
+        let empty = self.scope_stacks.empty();
+        let paths = self.deep_injections.paths.clone().unwrap_or_default();
+        let mut ids = Vec::new();
+        let mut missing = Vec::new();
+        let mut cursor = boundary;
+        let mut known = None;
+        while cursor != empty {
+            if let Some(progress) = self.deep_injections.progress.get(&cursor) {
+                known = Some(Arc::clone(progress));
+                break;
+            }
+            missing.push((cursor, ids.len()));
+            cursor = self.scope_stacks.run_ids_into(cursor, true, &mut ids);
+        }
+        let mut progress = known.unwrap_or_else(|| vec![0; paths.len()].into());
+        if missing.is_empty() {
+            return progress;
+        }
+        // As for name chunks, the bound grows with the deepest path.
+        let max_entries = MAX_SCOPE_STACK_CACHE_ENTRIES.max(2 * missing.len());
+        if self.deep_injections.progress.len() + missing.len() > max_entries {
+            self.deep_injections.progress.clear();
+        }
+        let mut end = ids.len();
+        for (stack, start) in missing.into_iter().rev() {
+            let mut next = progress.to_vec();
+            for scope in ids[start..end].iter().rev() {
+                let name = self.scope_names.get(*scope).unwrap_or_default();
+                advance_injection_paths(&paths, &mut next, name);
+            }
+            end = start;
+            progress = next.into();
+            self.deep_injections
+                .progress
+                .insert(stack, Arc::clone(&progress));
+        }
+        progress
     }
 
     fn root_scope_stack_id(&mut self) -> ScopeStackId {
@@ -6363,6 +7221,8 @@ impl BoundCandidateBlueprint {
 #[derive(Debug)]
 struct CandidateBlueprint {
     candidates: Vec<Candidate>,
+    /// A limit cut flattening short (see `CandidateFlattening::limited`).
+    limited: bool,
     matchers: Arc<[Arc<CompiledPattern>]>,
     pattern_set_search: Option<PatternSetMatcher>,
 }
@@ -6905,6 +7765,14 @@ impl StateInterner {
     fn len(&self) -> usize {
         self.states.len()
     }
+
+    /// Estimated heap bytes held by interned states, counting the newest
+    /// frame node each one keeps alive.
+    fn retained_bytes(&self) -> usize {
+        vec_heap_bytes(&self.states)
+            + map_heap_bytes(&self.ids)
+            + self.states.len() * arc_heap_bytes(std::mem::size_of::<FrameNode>())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -6912,6 +7780,76 @@ struct CandidateSearchResult {
     best: Option<(usize, MatchResult)>,
     fallback_budget_killed: bool,
     fallback_steps: u64,
+}
+
+/// Whitespace-separated components of one injection selector path.
+type SelectorPath = Box<[Box<str>]>;
+
+/// State for matching injection selectors against deep stacks.
+#[derive(Debug, Clone, Default)]
+struct DeepInjectionMatches {
+    /// Whitespace-separated components of every selector path, in selector
+    /// and token order; built on first use.
+    paths: Option<Arc<[SelectorPath]>>,
+    /// Components of each path matched greedily over the levels of a chunk
+    /// boundary stack.
+    progress: FastMap<ScopeStackId, Arc<[u32]>>,
+    /// Outcomes by the set of fully matched paths.
+    outcomes: FastMap<Box<[u64]>, Arc<InjectionOutcome>>,
+}
+
+impl DeepInjectionMatches {
+    /// Bytes that grow with input. The paths are sized by the grammar, and
+    /// the outcomes are shared with the entry-bounded outcome interner.
+    fn retained_bytes(&self) -> usize {
+        let paths = self.paths.as_deref().map_or(0, <[_]>::len);
+        map_heap_bytes(&self.progress)
+            + self.progress.len() * arc_heap_bytes(paths * std::mem::size_of::<u32>())
+            + map_heap_bytes(&self.outcomes)
+            + self.outcomes.len() * paths.div_ceil(64) * std::mem::size_of::<u64>()
+    }
+}
+
+/// Selector paths as `scope_path_matches` splits them, in the order
+/// `injection_outcome` meets them.
+fn injection_selector_paths(selectors: &[CompiledInjectionSelector]) -> Arc<[SelectorPath]> {
+    selectors
+        .iter()
+        .flat_map(|selector| selector.selector_tokens.iter())
+        .filter_map(|token| match token {
+            SelectorToken::Word(path) => Some(path.split_whitespace().map(Box::from).collect()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Advances each path's greedy match over one more level, as
+/// `scope_path_matches` scans a stack from its outermost level.
+fn advance_injection_paths(paths: &[SelectorPath], progress: &mut [u32], scope: &str) {
+    for (path, matched) in paths.iter().zip(progress) {
+        if path
+            .get(*matched as usize)
+            .is_some_and(|component| scope_component_matches(component, scope))
+        {
+            *matched += 1;
+        }
+    }
+}
+
+fn matched_injection_paths(paths: &[SelectorPath], progress: &[u32]) -> Box<[u64]> {
+    let mut matched = vec![0u64; paths.len().div_ceil(64)];
+    for (index, (path, progress)) in paths.iter().zip(progress).enumerate() {
+        if *progress as usize == path.len() {
+            matched[index / 64] |= 1 << (index % 64);
+        }
+    }
+    matched.into()
+}
+
+/// Heap bytes of one resolved incremental stack whose own run occupies
+/// `run_heap_bytes`; its chunks are shared and counted separately.
+fn resolved_scope_storage_bytes(run_heap_bytes: usize) -> usize {
+    arc_heap_bytes(std::mem::size_of::<ScopeStorage>()) + run_heap_bytes
 }
 
 fn empty_repository_context() -> &'static Arc<RepositoryBindings> {
@@ -7967,6 +8905,23 @@ fn push_scope_capture(
     }
 }
 
+/// Fallback regex steps one line may spend. Dense lines need regex work in
+/// proportion to their length, at least, so the line limit grows with the
+/// line rather than cutting long legitimate lines short; an 8 KiB line gets
+/// about 16.8M steps. A call's budget still bounds its lines together (see
+/// [`fallback_call_budget`]). A line never gets more than a call of that line
+/// alone, which holds `tokenize_line`, whose calls have no budget of their
+/// own, to the per-call rate on lines past about 15 KiB.
+fn line_fallback_step_limit(line_bytes: usize) -> u64 {
+    MIN_FALLBACK_STEPS_PER_LINE
+        .max(
+            u64::try_from(line_bytes)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(FALLBACK_STEPS_PER_LINE_BYTE),
+        )
+        .min(fallback_call_budget(line_bytes))
+}
+
 fn fallback_call_budget(source_bytes: usize) -> u64 {
     MIN_FALLBACK_STEPS_PER_CALL.max(
         u64::try_from(source_bytes)
@@ -8131,12 +9086,9 @@ fn selector_tokens_match<T: AsRef<str>>(tokens: &[SelectorToken], stack: &[T]) -
     if tokens.is_empty() {
         return false;
     }
-    let mut parser = SelectorParser {
-        tokens,
-        index: 0,
-        stack,
-    };
-    parser.parse_expression()
+    let mut parser = SelectorParser::new(tokens, stack);
+    let value = parser.parse_expression();
+    value && !parser.too_deep
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -8194,6 +9146,16 @@ fn tokenize_selector(selector: &str) -> Vec<SelectorToken> {
         }
     }
     flush_word(&mut word, &mut tokens);
+    // The parser recurses on each parenthesis and negation. vscode-textmate
+    // does too, without a bound, and overflows its stack on a deep selector.
+    // One nested past the limit gets no tokens, so like an empty or
+    // malformed selector it matches nothing. Parsing takes the same path
+    // for every scope stack, so checking once against an empty one suffices.
+    let mut parser = SelectorParser::<&str>::new(&tokens, &[]);
+    parser.parse_expression();
+    if parser.too_deep {
+        return Vec::new();
+    }
     tokens
 }
 
@@ -8201,9 +9163,34 @@ struct SelectorParser<'a, T> {
     tokens: &'a [SelectorToken],
     index: usize,
     stack: &'a [T],
+    /// Open parentheses and negations around the current token.
+    nesting: usize,
+    /// The selector nests past `MAX_SELECTOR_NESTING`; parsing stopped.
+    too_deep: bool,
 }
 
-impl<T: AsRef<str>> SelectorParser<'_, T> {
+impl<'a, T: AsRef<str>> SelectorParser<'a, T> {
+    fn new(tokens: &'a [SelectorToken], stack: &'a [T]) -> Self {
+        Self {
+            tokens,
+            index: 0,
+            stack,
+            nesting: 0,
+            too_deep: false,
+        }
+    }
+
+    /// Enters one more level of nesting, or stops parsing past the limit.
+    fn nest(&mut self) -> bool {
+        if self.nesting >= MAX_SELECTOR_NESTING {
+            self.too_deep = true;
+            self.index = self.tokens.len();
+            return false;
+        }
+        self.nesting += 1;
+        true
+    }
+
     fn parse_expression(&mut self) -> bool {
         self.parse_or()
     }
@@ -8239,7 +9226,12 @@ impl<T: AsRef<str>> SelectorParser<'_, T> {
     fn parse_unary(&mut self) -> bool {
         if matches!(self.tokens.get(self.index), Some(SelectorToken::Not)) {
             self.index += 1;
-            return !self.parse_unary();
+            if !self.nest() {
+                return false;
+            }
+            let value = !self.parse_unary();
+            self.nesting -= 1;
+            return value;
         }
         self.parse_primary()
     }
@@ -8252,7 +9244,11 @@ impl<T: AsRef<str>> SelectorParser<'_, T> {
             }
             Some(SelectorToken::LeftParen) => {
                 self.index += 1;
+                if !self.nest() {
+                    return false;
+                }
                 let value = self.parse_expression();
+                self.nesting -= 1;
                 if matches!(self.tokens.get(self.index), Some(SelectorToken::RightParen)) {
                     self.index += 1;
                 }
@@ -8298,6 +9294,10 @@ fn scope_component_matches(component: &str, scope: &str) -> bool {
             .strip_prefix(component)
             .is_some_and(|rest| rest.starts_with('.'))
 }
+
+#[cfg(test)]
+#[path = "tokenizer_limits_tests.rs"]
+mod limits_tests;
 
 #[cfg(test)]
 mod tests {
@@ -8734,6 +9734,7 @@ mod tests {
                             builds.fetch_add(1, Ordering::Relaxed);
                             (
                                 Arc::new(CandidateBlueprint {
+                                    limited: false,
                                     candidates: Vec::new(),
                                     matchers: Arc::from([]),
                                     pattern_set_search: None,
@@ -8787,6 +9788,7 @@ mod tests {
                         active.fetch_sub(1, Ordering::SeqCst);
                         (
                             Arc::new(CandidateBlueprint {
+                                limited: false,
                                 candidates: Vec::new(),
                                 matchers: Arc::from([]),
                                 pattern_set_search: None,
@@ -8835,6 +9837,7 @@ mod tests {
             injection_outcome: PreparedInjectionOutcomeId(0),
         };
         let blueprint = Arc::new(CandidateBlueprint {
+            limited: false,
             candidates: vec![Candidate {
                 order: 0,
                 base_grammar_id: GrammarId(0),
@@ -8866,6 +9869,7 @@ mod tests {
         let pattern_set_search = PatternSetMatcher::from_shared_compiled(Arc::clone(&matchers));
         let scanner_bytes = pattern_set_search.retained_heap_bytes();
         let blueprint = CandidateBlueprint {
+            limited: false,
             candidates: Vec::new(),
             matchers,
             pattern_set_search: Some(pattern_set_search),
@@ -11165,8 +12169,8 @@ mod tests {
         assert!(highlighted.lines[0].segments.iter().all(|segment| {
             highlighted.lines[0]
                 .scope_table
-                .stack(segment.scope_stack)
-                .is_some_and(|stack| !stack.is_empty())
+                .stack_len(segment.scope_stack)
+                .is_some_and(|len| len > 0)
         }));
         assert!(Arc::ptr_eq(
             &highlighted.lines[0].scope_table,
@@ -11252,7 +12256,7 @@ mod tests {
         // Atoms keep first-appearance order across the emitted stacks.
         assert_eq!(table.atom_count(), 4);
         assert_eq!(
-            table.stack(refs[0]).unwrap(),
+            table.stack_atoms(refs[0]).as_ref(),
             &[
                 ScopeAtomId(0),
                 ScopeAtomId(1),
@@ -11261,6 +12265,203 @@ mod tests {
                 ScopeAtomId(2)
             ]
         );
+    }
+
+    #[test]
+    fn output_scope_table_size_is_linear_in_nesting_depth() {
+        let mut scope_names = ScopeInterner::default();
+        let mut scope_stacks = ScopeStackInterner::default();
+        let source = scope_names.intern("source.fixture");
+        let nested = scope_names.intern("meta.nested");
+        let open = scope_names.intern("punctuation.open");
+        let close = scope_names.intern("punctuation.close");
+        let root = scope_stacks.push(scope_stacks.empty(), source, &scope_names);
+        let depth = 5 * SCOPE_PATH_CHUNK_LEN + 7;
+        let mut spine = vec![root];
+        for _ in 0..depth {
+            let parent = *spine.last().unwrap();
+            spine.push(scope_stacks.push(parent, nested, &scope_names));
+        }
+        // Openers outermost first, then closers innermost first: a comb whose
+        // stacks share every level but the last, emitted in both orders.
+        let mut emitted = spine
+            .iter()
+            .map(|stack| scope_stacks.push(*stack, open, &scope_names))
+            .collect::<Vec<_>>();
+        for stack in spine.iter().rev() {
+            emitted.push(*stack);
+            emitted.push(scope_stacks.push(*stack, close, &scope_names));
+        }
+
+        let mut builder = OutputScopeTableBuilder::new();
+        let refs = emitted
+            .iter()
+            .map(|stack| builder.intern_engine_stack(*stack))
+            .collect::<Vec<_>>();
+        let table = builder.finish(
+            &scope_stacks,
+            &scope_names,
+            &mut OutputScopeTableCache::default(),
+        );
+
+        let mut copied_levels = 0;
+        for (stack, output) in emitted.iter().zip(&refs) {
+            let expected = scope_stacks.resolve(*stack, &scope_names);
+            copied_levels += expected.len();
+            assert_eq!(table.stack_len(*output), Some(expected.len()));
+            assert!(
+                table
+                    .stack_names(*output)
+                    .eq(expected.iter().map(String::as_str))
+            );
+            assert_eq!(table.stack_atoms(*output).len(), expected.len());
+            if let Some(ancestor) = table.ancestor(*output) {
+                assert!(ancestor.0 < output.0);
+                let prefix = table.stack_names(ancestor).collect::<Vec<_>>();
+                assert!(prefix.len() < expected.len());
+                assert!(prefix.iter().zip(&expected).all(|(a, b)| a == b));
+            }
+        }
+        assert!(table.chunk_count() > 0);
+        assert!(table.chunk_count() <= depth / SCOPE_PATH_CHUNK_LEN + 1);
+        // Every run holds at most one chunk's worth of levels, where a table
+        // that copies whole stacks would hold every level of every stack.
+        assert!(
+            table.path_atom_count()
+                <= (table.stack_count() + table.chunk_count()) * SCOPE_PATH_CHUNK_LEN
+        );
+        assert!(table.path_atom_count() * 4 < copied_levels);
+    }
+
+    #[test]
+    fn deep_injection_outcomes_match_whole_stack_matching() {
+        let grammar = r#"{
+            "scopeName": "source.inj",
+            "patterns": [
+                {"begin": ">", "end": "\\z", "name": "meta.w", "patterns": [{"include": "$self"}]},
+                {"begin": "<", "end": "\\z", "name": "meta.x", "patterns": [{"include": "$self"}]},
+                {"begin": "\\{", "end": "\\}", "name": "meta.y", "patterns": [{"include": "$self"}]},
+                {"begin": "\\(", "end": "\\)", "name": "meta.z.inner", "patterns": [{"include": "$self"}]}
+            ],
+            "injections": {
+                "L:meta.w - meta.x": {"patterns": [{"match": "!", "name": "keyword.a"}]},
+                "R:source.inj meta.y meta.w meta.z": {"patterns": [{"match": "!", "name": "keyword.b"}]},
+                "L:(meta.x | meta.z) meta.y, meta.w meta.w meta.w": {"patterns": [{"match": "\\?", "name": "keyword.c"}]},
+                "meta.y meta.y -(meta.z meta.x)": {"patterns": [{"match": "~", "name": "keyword.d"}]}
+            }
+        }"#;
+        let mut tokenizer = TextMateTokenizer::from_grammar(grammar).unwrap();
+        let mut state = TokenizerState::default();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for line_index in 0..60 {
+            // A long run of one opener crosses chunk boundaries with only
+            // some paths matched; a mixed tail then varies them.
+            let mut line = String::new();
+            let opener = b"><{("[(next() % 4) as usize] as char;
+            for _ in 0..40 + next() % 120 {
+                line.push(opener);
+            }
+            for _ in 0..40 {
+                line.push(b"><{({(>!?~})"[(next() % 12) as usize] as char);
+            }
+            line.push('\n');
+            state = tokenizer
+                .tokenize_line_shared_scopes(&line, state, line_index)
+                .state;
+        }
+        let mut deepest = 0;
+        let mut deep_stacks = 0;
+        for id in 0..tokenizer.scope_stacks.len() {
+            let stack = ScopeStackId(id as u32);
+            let names = tokenizer.scope_names_of(tokenizer.scope_stacks.resolve_ids(stack).iter());
+            deepest = deepest.max(names.len());
+            deep_stacks += usize::from(names.len() > SCOPE_PATH_CHUNK_LEN);
+            let (_, expected) = tokenizer.injection_outcome(&names);
+            let (_, outcome) = tokenizer.injection_outcome_for_stack(stack);
+            assert_eq!(outcome, expected, "stack {id}: {names:?}");
+        }
+        assert!(deepest > 4 * SCOPE_PATH_CHUNK_LEN, "{deepest} levels");
+        assert!(deep_stacks > 1_000, "{deep_stacks} deep stacks");
+        // Deep stacks differ in which paths match, yet share few outcomes.
+        let outcomes = tokenizer.deep_injections.outcomes.len();
+        assert!((3..64).contains(&outcomes), "{outcomes} outcomes");
+    }
+
+    #[test]
+    fn resolved_scope_stack_cache_is_bounded_by_bytes_for_deep_stacks() {
+        let grammar = r#"{
+            "scopeName": "source.deep",
+            "patterns": [{
+                "begin": "\\[", "end": "\\]", "name": "meta.deep",
+                "patterns": [{"include": "$self"}]
+            }]
+        }"#;
+        let mut tokenizer = TextMateTokenizer::from_grammar(grammar).unwrap();
+        let mut state = TokenizerState::default();
+        let mut deepest = 0;
+        let mut retained_levels = 0;
+        for line_index in 0..1_000 {
+            let line = tokenizer.tokenize_line_shared_scopes("[\n", state, line_index);
+            for token in &line.tokens {
+                let levels = token.scopes.shared_path().len();
+                deepest = deepest.max(levels);
+                retained_levels += levels;
+            }
+            state = line.state;
+            assert!(tokenizer.resolved_scope_stack_cache_bytes <= MAX_SCOPE_STACK_CACHE_BYTES);
+            assert!(
+                tokenizer.resolved_scope_stack_cache.len() * resolved_scope_storage_bytes(0)
+                    <= tokenizer.resolved_scope_stack_cache_bytes
+            );
+        }
+        assert!(deepest > 1_000);
+        // Keeping every resolved stack would far exceed the byte bound.
+        assert!(retained_levels * std::mem::size_of::<Arc<str>>() > MAX_SCOPE_STACK_CACHE_BYTES);
+    }
+
+    #[test]
+    fn output_scope_table_keeps_stacks_within_one_chunk_contiguous() {
+        let mut scope_names = ScopeInterner::default();
+        let mut scope_stacks = ScopeStackInterner::default();
+        let nested = scope_names.intern("meta.nested");
+        let mut stack = scope_stacks.empty();
+        let mut emitted = Vec::new();
+        for _ in 0..SCOPE_PATH_CHUNK_LEN + 1 {
+            stack = scope_stacks.push(stack, nested, &scope_names);
+            emitted.push(stack);
+        }
+        let mut builder = OutputScopeTableBuilder::new();
+        let refs = emitted
+            .iter()
+            .map(|stack| builder.intern_engine_stack(*stack))
+            .collect::<Vec<_>>();
+        let table = builder.finish(
+            &scope_stacks,
+            &scope_names,
+            &mut OutputScopeTableCache::default(),
+        );
+        for output in &refs[..SCOPE_PATH_CHUNK_LEN] {
+            let len = table.stack_len(*output).unwrap();
+            assert!(
+                matches!(table.stack_atoms(*output), Cow::Borrowed(atoms) if atoms.len() == len)
+            );
+        }
+        let deepest = *refs.last().unwrap();
+        assert_eq!(table.chunk_count(), 1);
+        assert_eq!(
+            table.stack_run(deepest, SCOPE_PATH_CHUNK_LEN),
+            Some((SCOPE_PATH_CHUNK_LEN, &[ScopeAtomId(0)][..]))
+        );
+        assert!(
+            matches!(table.stack_atoms(deepest), Cow::Owned(atoms) if atoms.len() == SCOPE_PATH_CHUNK_LEN + 1)
+        );
+        assert_eq!(table.stack_run(deepest, SCOPE_PATH_CHUNK_LEN + 1), None);
     }
 
     #[test]
@@ -11343,6 +12544,27 @@ mod tests {
             }
         }
         TextMateTokenizer::new(set, root.expect("root language"))
+    }
+
+    #[test]
+    fn line_step_limit_never_passes_a_call_of_that_line() {
+        assert_eq!(line_fallback_step_limit(0), MIN_FALLBACK_STEPS_PER_LINE);
+        assert_eq!(
+            line_fallback_step_limit(8192),
+            8192 * FALLBACK_STEPS_PER_LINE_BYTE
+        );
+        // Past the call floor, a line gets what a call of it alone gets.
+        assert_eq!(
+            line_fallback_step_limit(20_000),
+            MIN_FALLBACK_STEPS_PER_CALL
+        );
+        assert_eq!(
+            line_fallback_step_limit(1 << 20),
+            (1 << 20) * FALLBACK_STEPS_PER_SOURCE_BYTE
+        );
+        for bytes in [0, 1, 7_812, 7_813, 15_625, 62_500, 62_501, 1 << 24] {
+            assert!(line_fallback_step_limit(bytes) <= fallback_call_budget(bytes));
+        }
     }
 
     #[test]
@@ -11618,7 +12840,7 @@ mod lazy_bundle_tests {
                 .include_availability_cache
                 .borrow()
                 .iter()
-                .map(|(node, available)| (format!("{node:?}"), *available))
+                .map(|(node, available)| format!("{node:?} {available:?}"))
                 .collect::<Vec<_>>();
             entries.sort();
             entries
@@ -11635,7 +12857,7 @@ mod lazy_bundle_tests {
             let (searched, root, external) = tokenizer_with(blob);
             assert!(searched.grammars().grammar(external).is_some());
             let available =
-                searched.top_level_has_available_rule(external, root, &mut FastSet::default(), 1);
+                searched.top_level_availability(external, root, &mut FastSet::default(), 1);
             let language = &bundle.grammar_blobs[blob].language;
             assert_eq!(shortcut, Some(available), "{language}");
             assert_eq!(cache(&recorded), cache(&searched), "{language}");

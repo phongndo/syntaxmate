@@ -1,7 +1,7 @@
 use std::{borrow::Cow, collections::HashSet, fmt, sync::Arc};
 
 use super::ast::{AnchorKind, Ast, ClassAtom, LookKind, PerlClassKind, RegexFlags};
-use super::backtrack::{FallbackMatcher, char_at, is_line_end_position, previous_char};
+use super::backtrack::{FallbackMatcher, StepBudget, char_at, is_line_end_position, previous_char};
 use super::prefilter::{LiteralSet, find_byte_set};
 use super::scanner::Scanner;
 use super::translate::{AnchorStrategy, Translation, translate};
@@ -840,13 +840,13 @@ impl NixUriMatcher {
             while run_start > from && is_nix_uri_scheme_byte(bytes[run_start - 1]) {
                 run_start -= 1;
             }
-            for (start, byte) in bytes.iter().enumerate().take(found).skip(run_start) {
-                if is_ascii_alpha(*byte)
-                    && line.is_char_boundary(start)
-                    && let Some(result) = self.match_at(line, start)
-                {
-                    return Some(result);
-                }
+            // Every start in the run reaches this colon and the same body, so
+            // the leftmost alphabetic start decides the whole run. Trying each
+            // start would rescan the run from each, quadratic in its length.
+            if let Some(start) = (run_start..found).find(|&start| is_ascii_alpha(bytes[start]))
+                && let Some(result) = self.match_at(line, start)
+            {
+                return Some(result);
             }
             pos = found + 1;
         }
@@ -854,24 +854,35 @@ impl NixUriMatcher {
     }
 
     fn match_end_at(&self, line: &str, start: usize) -> Option<usize> {
+        Self::scan_at(line, start).ok()
+    }
+
+    /// The end of a match at `start`, or the bytes a failed attempt read.
+    fn scan_at(line: &str, start: usize) -> Result<usize, usize> {
         let bytes = line.as_bytes();
-        let first = *bytes.get(start)?;
+        let Some(&first) = bytes.get(start) else {
+            return Err(0);
+        };
         if !is_ascii_alpha(first) || !line.is_char_boundary(start) {
-            return None;
+            return Err(1);
         }
         let mut pos = start + 1;
         while pos < bytes.len() && is_nix_uri_scheme_byte(bytes[pos]) {
             pos += 1;
         }
         if bytes.get(pos).copied() != Some(b':') {
-            return None;
+            return Err(pos - start);
         }
         pos += 1;
         let body_start = pos;
         while pos < bytes.len() && is_nix_uri_body_byte(bytes[pos]) {
             pos += 1;
         }
-        (pos != body_start && line.is_char_boundary(pos)).then_some(pos)
+        if pos != body_start && line.is_char_boundary(pos) {
+            Ok(pos)
+        } else {
+            Err(pos - start)
+        }
     }
 
     fn match_at(&self, line: &str, start: usize) -> Option<MatchResult> {
@@ -1476,27 +1487,82 @@ impl AutomataMatcher {
             .then(|| prefilter.may_match(line, from))
     }
 
-    pub(crate) fn find_report_for_selection(
+    pub(crate) fn is_vm(&self) -> bool {
+        matches!(self.engine, NativeEngine::Vm(_))
+    }
+
+    /// Like [`Matcher::find`], but a VM search cut short by its step budget
+    /// is reported as an error instead of reading as no match.
+    pub(crate) fn find_report(
         &self,
         line: &str,
         from: usize,
         ctx: AnchorContext,
     ) -> Result<(Option<MatchResult>, Option<usize>), super::FallbackError> {
         match &self.engine {
-            NativeEngine::Simple(matcher) => Ok((matcher.find(line, from, ctx), None)),
-            NativeEngine::WordSet(matcher) => Ok((matcher.find(line, from), None)),
-            NativeEngine::SymbolSet(matcher) => Ok((matcher.find(line, from), None)),
-            NativeEngine::DelimitedFields(matcher) => Ok((matcher.find(line, from), None)),
-            NativeEngine::NixUri(matcher) => Ok((matcher.find(line, from), None)),
             NativeEngine::Vm(matcher) => {
                 if !anchor_permits_search(self.translation.anchor_strategy, from, ctx, line) {
                     return Ok((None, None));
                 }
-                matcher
-                    .try_find_for_selection(line, from, ctx)
-                    .map(|report| (report.result, Some(report.steps)))
+                matcher.try_find(line, from, ctx).map(|report| {
+                    let steps =
+                        report.steps + search_span_steps(line, from, report.result.as_ref());
+                    (report.result, Some(steps))
+                })
+            }
+            _ => {
+                let result = self.find(line, from, ctx);
+                let steps = search_span_steps(line, from, result.as_ref());
+                Ok((result, Some(steps)))
             }
         }
+    }
+
+    /// Bytes a native attempt at `start` read to return `result`: a match
+    /// reads its own span, and a failed attempt at most the pattern's own
+    /// length, except a URI's scheme and body runs, which may be long.
+    fn native_attempt_bytes(
+        &self,
+        line: &str,
+        start: usize,
+        result: Option<&MatchResult>,
+    ) -> usize {
+        match (result, &self.engine) {
+            (Some(result), _) => result.end.saturating_sub(start),
+            (None, NativeEngine::NixUri(_)) => {
+                NixUriMatcher::scan_at(line, start).err().unwrap_or(0)
+            }
+            (None, _) => 0,
+        }
+    }
+
+    pub(crate) fn find_report_for_selection(
+        &self,
+        line: &str,
+        from: usize,
+        ctx: AnchorContext,
+    ) -> Result<(Option<MatchResult>, Option<usize>), super::FallbackError> {
+        let result = match &self.engine {
+            NativeEngine::Simple(matcher) => matcher.find(line, from, ctx),
+            NativeEngine::WordSet(matcher) => matcher.find(line, from),
+            NativeEngine::SymbolSet(matcher) => matcher.find(line, from),
+            NativeEngine::DelimitedFields(matcher) => matcher.find(line, from),
+            NativeEngine::NixUri(matcher) => matcher.find(line, from),
+            NativeEngine::Vm(matcher) => {
+                if !anchor_permits_search(self.translation.anchor_strategy, from, ctx, line) {
+                    return Ok((None, None));
+                }
+                return matcher
+                    .try_find_for_selection(line, from, ctx)
+                    .map(|report| {
+                        let steps =
+                            report.steps + search_span_steps(line, from, report.result.as_ref());
+                        (report.result, Some(steps))
+                    });
+            }
+        };
+        let steps = search_span_steps(line, from, result.as_ref());
+        Ok((result, Some(steps)))
     }
 
     pub(crate) fn find_report_at(
@@ -1508,16 +1574,20 @@ impl AutomataMatcher {
         if !anchor_permits_at(self.translation.anchor_strategy, start, ctx, line) {
             return Ok((None, None));
         }
-        match &self.engine {
-            NativeEngine::Simple(matcher) => Ok((matcher.match_at(line, start), None)),
-            NativeEngine::WordSet(matcher) => Ok((matcher.match_at(line, start), None)),
-            NativeEngine::SymbolSet(matcher) => Ok((matcher.match_at(line, start), None)),
-            NativeEngine::DelimitedFields(matcher) => Ok((matcher.match_at(line, start), None)),
-            NativeEngine::NixUri(matcher) => Ok((matcher.match_at(line, start), None)),
-            NativeEngine::Vm(matcher) => matcher
-                .try_find_at(line, start, ctx)
-                .map(|report| (report.result, Some(report.steps))),
-        }
+        let result = match &self.engine {
+            NativeEngine::Simple(matcher) => matcher.match_at(line, start),
+            NativeEngine::WordSet(matcher) => matcher.match_at(line, start),
+            NativeEngine::SymbolSet(matcher) => matcher.match_at(line, start),
+            NativeEngine::DelimitedFields(matcher) => matcher.match_at(line, start),
+            NativeEngine::NixUri(matcher) => matcher.match_at(line, start),
+            NativeEngine::Vm(matcher) => {
+                return matcher
+                    .try_find_at(line, start, ctx)
+                    .map(|report| (report.result, Some(report.steps)));
+            }
+        };
+        let steps = native_steps(self.native_attempt_bytes(line, start, result.as_ref()));
+        Ok((result, Some(steps)))
     }
 
     pub(crate) fn selection_prefilter_viable(
@@ -1532,6 +1602,7 @@ impl AutomataMatcher {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn find_at_for_selection_with_scratch(
         &self,
         line: &str,
@@ -1540,40 +1611,65 @@ impl AutomataMatcher {
         materialize_specialized_captures: bool,
         scratch: &mut super::bytecode::BytecodeScratch,
         prevalidated: bool,
+        budget: &mut super::backtrack::StepBudget,
     ) -> Result<Option<MatchResult>, super::FallbackError> {
         if !anchor_permits_at(self.translation.anchor_strategy, start, ctx, line) {
             return Ok(None);
         }
-        match &self.engine {
-            NativeEngine::Simple(matcher) => Ok(if materialize_specialized_captures {
-                matcher.match_at(line, start)
-            } else {
-                matcher.match_at_without_captures(line, start)
-            }),
-            NativeEngine::WordSet(matcher) => Ok(if materialize_specialized_captures {
-                matcher.match_at(line, start)
-            } else {
-                matcher.match_at_without_captures(line, start)
-            }),
-            NativeEngine::SymbolSet(matcher) => Ok(if materialize_specialized_captures {
-                matcher.match_at(line, start)
-            } else {
-                matcher.match_at_without_captures(line, start)
-            }),
-            NativeEngine::DelimitedFields(matcher) => Ok(if materialize_specialized_captures {
-                matcher.match_at(line, start)
-            } else {
-                matcher.match_at_without_captures(line, start)
-            }),
-            NativeEngine::NixUri(matcher) => Ok(if materialize_specialized_captures {
-                matcher.match_at(line, start)
-            } else {
-                matcher.match_at_without_captures(line, start)
-            }),
-            NativeEngine::Vm(matcher) => matcher
-                .try_find_at_for_selection(line, start, ctx, scratch, prevalidated)
-                .map(|report| report.result),
-        }
+        let result = match &self.engine {
+            NativeEngine::Simple(matcher) => {
+                if materialize_specialized_captures {
+                    matcher.match_at(line, start)
+                } else {
+                    matcher.match_at_without_captures(line, start)
+                }
+            }
+            NativeEngine::WordSet(matcher) => {
+                if materialize_specialized_captures {
+                    matcher.match_at(line, start)
+                } else {
+                    matcher.match_at_without_captures(line, start)
+                }
+            }
+            NativeEngine::SymbolSet(matcher) => {
+                if materialize_specialized_captures {
+                    matcher.match_at(line, start)
+                } else {
+                    matcher.match_at_without_captures(line, start)
+                }
+            }
+            NativeEngine::DelimitedFields(matcher) => {
+                if materialize_specialized_captures {
+                    matcher.match_at(line, start)
+                } else {
+                    matcher.match_at_without_captures(line, start)
+                }
+            }
+            NativeEngine::NixUri(matcher) => {
+                if materialize_specialized_captures {
+                    matcher.match_at(line, start)
+                } else {
+                    matcher.match_at_without_captures(line, start)
+                }
+            }
+            NativeEngine::Vm(matcher) => {
+                return matcher
+                    .try_find_at_for_selection(line, start, ctx, scratch, prevalidated, budget)
+                    .map(|report| report.result);
+            }
+        };
+        // A set search may attempt every entry at every start, so native
+        // attempts draw on its budget like the VM's.
+        budget
+            .charge(native_steps(self.native_attempt_bytes(
+                line,
+                start,
+                result.as_ref(),
+            )))
+            .map_err(|_| super::FallbackError::BudgetExceeded {
+                steps: budget.used(),
+            })?;
+        Ok(result)
     }
 }
 
@@ -1965,6 +2061,108 @@ struct StartBytePrefilter {
     bitmap: [u64; 4],
 }
 
+/// Step budget of a set search outside the tokenizer, which passes its own.
+const DEFAULT_SET_SEARCH_STEPS: usize = 2_000_000;
+
+/// Bytes a native engine reads, charged as one regex step. Native engines
+/// compare bytes or run memchr, many bytes to a backtracking step's cost, but
+/// nothing else bounds how often a grammar runs them: a line can search every
+/// candidate from every token start. Charging what each search or attempt
+/// read keeps that inside the line and call budgets.
+const NATIVE_BYTES_PER_STEP: usize = 16;
+
+/// Steps charged for a native search or attempt that read `bytes`.
+fn native_steps(bytes: usize) -> usize {
+    1 + bytes / NATIVE_BYTES_PER_STEP
+}
+
+/// Steps charged for the reading a search from `from` does outside any step
+/// count, up to its match's end or the end of the line: a native engine's
+/// whole search, or the prefilter and start-byte skips around the VM's
+/// attempts. A line can search each of thousands of candidates from every
+/// token start, and each search may read the rest of the line.
+pub(crate) fn search_span_steps(line: &str, from: usize, result: Option<&MatchResult>) -> usize {
+    native_steps(
+        result
+            .map_or(line.len(), |result| result.end)
+            .saturating_sub(from),
+    )
+}
+
+/// Scanner work charged as one regex step. A unit of work is a thread
+/// stepped, an epsilon instruction followed, or a start examined: a few
+/// comparisons, measured at 1.5 to 3.5 ns. A frontier search can rescan the
+/// same suffix from every token start, so this is what bounds a line's
+/// scanning: the line limit allows 0.1 to 0.25 s of it.
+const SCANNER_WORK_PER_STEP: usize = 4;
+
+/// Outcome of one [`PatternSetMatcher`] search. Its steps are the ones it
+/// charged to the caller's budget.
+#[derive(Debug, Default)]
+pub(crate) struct SetSearch {
+    /// Winning entry and its selection result.
+    pub(crate) found: Option<(usize, MatchResult)>,
+    /// Some attempt was cut short, or the search ran out of budget before it
+    /// could finish. The selection is then not exact.
+    pub(crate) budget_killed: bool,
+    /// First entry whose attempt was cut short.
+    pub(crate) killed_entry: Option<usize>,
+    /// Entry attempts run on the budgeted VM.
+    pub(crate) vm_attempts: u32,
+    /// Entry attempts run by native matchers, plus whole-set native scans.
+    pub(crate) native_attempts: u32,
+    /// Entries whose attempt was cut short, skipped for the rest of the
+    /// search; empty until the first kill.
+    killed: Vec<u64>,
+}
+
+impl SetSearch {
+    #[inline]
+    fn killed_word(&self, word: usize) -> u64 {
+        self.killed.get(word).copied().unwrap_or(0)
+    }
+
+    fn kill(&mut self, index: usize, entries: usize) {
+        self.budget_killed = true;
+        self.killed_entry.get_or_insert(index);
+        if self.killed.is_empty() {
+            self.killed.resize(entry_words(entries), 0);
+        }
+        self.killed[index / 64] |= 1 << (index % 64);
+    }
+
+    /// Whether an attempt was cut short and the shared budget is spent:
+    /// every later attempt that needs a step would be cut short at once, so
+    /// the search stops.
+    fn is_stopped(&self, budget: &StepBudget) -> bool {
+        self.budget_killed && budget.is_exhausted()
+    }
+}
+
+/// Runs the scanner within what `budget` has left, charging its work. A
+/// scan that runs out stops, exhausts the budget, and marks the search cut
+/// short; one that finishes just past it keeps its result but is marked
+/// cut short too.
+fn scan(
+    scanner: &Scanner,
+    line: &str,
+    from: usize,
+    ctx: AnchorContext,
+    scratch: &mut super::bytecode::BytecodeScratch,
+    budget: &mut StepBudget,
+    search: &mut SetSearch,
+) -> Option<super::scanner::ScanMatch> {
+    let scratch = scratch.scanner();
+    let limit = budget.remaining().saturating_mul(SCANNER_WORK_PER_STEP);
+    let scanned = scanner.find_within(line, from, ctx, scratch, limit);
+    let charged = budget.charge(scratch.take_work().div_ceil(SCANNER_WORK_PER_STEP));
+    if scanned.is_err() || charged.is_err() {
+        let _ = budget.charge(budget.remaining());
+        search.budget_killed = true;
+    }
+    scanned.ok().flatten()
+}
+
 /// Native multi-pattern matcher. Leftmost match wins; on equal start offsets
 /// the lowest pattern index wins (regex-automata compatible).
 #[derive(Debug, Clone)]
@@ -2187,27 +2385,48 @@ impl PatternSetMatcher {
         from: usize,
         ctx: AnchorContext,
     ) -> Option<(usize, MatchResult)> {
+        let mut budget = StepBudget::new(DEFAULT_SET_SEARCH_STEPS);
         self.find_with_context_and_scratch(
             line,
             from,
             ctx,
             &mut super::bytecode::BytecodeScratch::default(),
+            &mut budget,
         )
-        .0
+        .found
     }
 
+    /// Ordered search for the leftmost match, lowest entry index first.
+    ///
+    /// Every attempt, scan, and replay in the search draws on `budget`, so the
+    /// caller can charge the whole search to its own limits through
+    /// [`StepBudget::used`]. One attempt may use at most its matcher's
+    /// per-attempt budget; an attempt cut short drops that entry for the
+    /// rest of this search, and once `budget` runs out the search stops. In
+    /// both cases the report is flagged as budget-killed: the selection is no
+    /// longer exact.
     pub(crate) fn find_with_context_and_scratch(
         &self,
         line: &str,
         from: usize,
         ctx: AnchorContext,
         scratch: &mut super::bytecode::BytecodeScratch,
-    ) -> (Option<(usize, MatchResult)>, bool) {
+        budget: &mut StepBudget,
+    ) -> SetSearch {
+        let mut search = SetSearch::default();
         if !line.is_char_boundary(from) {
-            return (None, false);
+            return search;
         }
         if let Some(set) = &self.literal_set {
-            let found = set.find(line, from).map(|(idx, start, end)| {
+            search.native_attempts = 1;
+            let found = set.find(line, from);
+            let examined = found
+                .map_or(line.len(), |(_, _, end)| end)
+                .saturating_sub(from);
+            if budget.charge(native_steps(examined)).is_err() {
+                search.budget_killed = true;
+            }
+            search.found = found.map(|(idx, start, end)| {
                 (
                     idx,
                     MatchResult {
@@ -2220,26 +2439,26 @@ impl PatternSetMatcher {
                     },
                 )
             });
-            return (found, false);
+            return search;
         }
-        if let Some(frontier) = &self.frontier {
-            return self.find_with_frontier(line, from, ctx, scratch, frontier);
-        }
-        if scanner_candidate_enabled()
-            && let Some((result, budget_killed)) = self.find_with_scanner(line, from, ctx, scratch)
-        {
-            return (result, budget_killed);
-        }
-
-        self.find_reference_with_buckets(
-            line,
-            from,
-            ctx,
-            scratch,
-            &self.dispatch,
-            self.start_prefilter.as_ref(),
-            None,
-        )
+        search.found = if let Some(frontier) = &self.frontier {
+            self.find_with_frontier(line, from, ctx, scratch, frontier, budget, &mut search)
+        } else if scanner_candidate_enabled() && self.scanner.is_some() {
+            self.find_with_scanner(line, from, ctx, scratch, budget, &mut search)
+        } else {
+            self.find_reference_with_buckets(
+                line,
+                from,
+                ctx,
+                scratch,
+                &self.dispatch,
+                self.start_prefilter.as_ref(),
+                None,
+                budget,
+                &mut search,
+            )
+        };
+        search
     }
 
     /// Ordered reference traversal: at each start (leftmost first) attempts
@@ -2254,15 +2473,15 @@ impl PatternSetMatcher {
         dispatch: &EntryDispatch,
         start_prefilter: Option<&StartBytePrefilter>,
         bound: Option<(usize, usize)>,
-    ) -> (Option<(usize, MatchResult)>, bool) {
+        budget: &mut StepBudget,
+        search: &mut SetSearch,
+    ) -> Option<(usize, MatchResult)> {
         let ascii_line = scratch.line_is_ascii(line);
         let start = match start_prefilter {
             Some(prefilter) => prefilter.next_start(line, from),
             None => Some(from),
         };
-        let Some(start) = start else {
-            return (None, false);
-        };
+        let start = start?;
         let line_generation = scratch.line_generation(line);
         let words = entry_words(self.entries.len());
         let mut exhausted =
@@ -2279,6 +2498,8 @@ impl PatternSetMatcher {
             bound,
             ascii_line,
             &mut exhausted,
+            budget,
+            search,
         );
         scratch.exhausted_entries().restore(exhausted);
         found
@@ -2296,10 +2517,11 @@ impl PatternSetMatcher {
         bound: Option<(usize, usize)>,
         ascii_line: bool,
         exhausted: &mut ExhaustedEntries,
-    ) -> (Option<(usize, MatchResult)>, bool) {
+        budget: &mut StepBudget,
+        search: &mut SetSearch,
+    ) -> Option<(usize, MatchResult)> {
         let mut skip_state = super::skip_prefix::SkipGateLineState::default();
         let mut line_has_comment: Option<bool> = None;
-        let mut budget_killed = false;
         let words = exhausted.words.len();
         debug_assert_eq!(dispatch.words, words);
         loop {
@@ -2316,8 +2538,10 @@ impl PatternSetMatcher {
             let mut pending = 0u64;
             loop {
                 while pending == 0 && word_index < words {
-                    pending =
-                        row[word_index] & class_mask[word_index] & !exhausted.words[word_index];
+                    pending = row[word_index]
+                        & class_mask[word_index]
+                        & !exhausted.words[word_index]
+                        & !search.killed_word(word_index);
                     word_index += 1;
                 }
                 if pending == 0 {
@@ -2353,10 +2577,13 @@ impl PatternSetMatcher {
                 }
                 // Dispatch proved the start byte and UTF-8 boundary; the
                 // required-literal check above proved the remaining guard.
-                let (result, killed) = self.match_entry_at(idx, line, start, ctx, scratch, true);
-                budget_killed |= killed;
-                if let Some(result) = result {
-                    return (Some((idx, result)), budget_killed);
+                if let Some(result) =
+                    self.match_entry_at(idx, line, start, ctx, scratch, true, budget, search)
+                {
+                    return Some((idx, result));
+                }
+                if search.is_stopped(budget) {
+                    return None;
                 }
             }
             if start == line.len() {
@@ -2378,9 +2605,10 @@ impl PatternSetMatcher {
             }
             .unwrap_or(line.len());
         }
-        (None, budget_killed)
+        None
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn find_with_frontier(
         &self,
         line: &str,
@@ -2388,48 +2616,71 @@ impl PatternSetMatcher {
         ctx: AnchorContext,
         scratch: &mut super::bytecode::BytecodeScratch,
         frontier: &CandidateFrontier,
-    ) -> (Option<(usize, MatchResult)>, bool) {
-        let regular = frontier.scanner.find(line, from, ctx, scratch.scanner());
-        let mut budget_killed = false;
-        let opaque = if let Some(selected) = regular {
-            let (found, killed) = self.find_reference_with_buckets(
-                line,
-                from,
-                ctx,
-                scratch,
-                &frontier.opaque_dispatch,
-                frontier.opaque_start_prefilter.as_ref(),
-                Some((selected.start, selected.pattern)),
-            );
-            budget_killed |= killed;
-            found
-        } else {
-            let (found, killed) = self.find_reference_with_buckets(
-                line,
-                from,
-                ctx,
-                scratch,
-                &frontier.opaque_dispatch,
-                frontier.opaque_start_prefilter.as_ref(),
-                None,
-            );
-            budget_killed |= killed;
-            found
-        };
-        if let Some(opaque) = opaque {
-            return (Some(opaque), budget_killed);
+        budget: &mut StepBudget,
+        search: &mut SetSearch,
+    ) -> Option<(usize, MatchResult)> {
+        let regular = scan(&frontier.scanner, line, from, ctx, scratch, budget, search);
+        let opaque = self.find_reference_with_buckets(
+            line,
+            from,
+            ctx,
+            scratch,
+            &frontier.opaque_dispatch,
+            frontier.opaque_start_prefilter.as_ref(),
+            regular.map(|selected| (selected.start, selected.pattern)),
+            budget,
+            search,
+        );
+        if opaque.is_some() || search.is_stopped(budget) {
+            return opaque;
         }
+        self.select_scanned(regular?, line, from, ctx, scratch, budget, search)
+    }
 
-        let Some(selected) = regular else {
-            return (None, budget_killed);
-        };
+    fn find_with_scanner(
+        &self,
+        line: &str,
+        from: usize,
+        ctx: AnchorContext,
+        scratch: &mut super::bytecode::BytecodeScratch,
+        budget: &mut StepBudget,
+        search: &mut SetSearch,
+    ) -> Option<(usize, MatchResult)> {
+        let scanner = self.scanner.as_ref()?;
+        let selected = scan(scanner, line, from, ctx, scratch, budget, search)?;
+        self.select_scanned(selected, line, from, ctx, scratch, budget, search)
+    }
+
+    /// Turns the scanner's pick into the selection: its own span when that
+    /// is provably exact, else an exact replay of the picked entry. The
+    /// scanner is a selector only, so if the replay disagrees (or a future
+    /// scanner bug picks a non-authoritative endpoint), fall back to the
+    /// exact reference traversal instead of reporting no match.
+    #[allow(clippy::too_many_arguments)]
+    fn select_scanned(
+        &self,
+        selected: super::scanner::ScanMatch,
+        line: &str,
+        from: usize,
+        ctx: AnchorContext,
+        scratch: &mut super::bytecode::BytecodeScratch,
+        budget: &mut StepBudget,
+        search: &mut SetSearch,
+    ) -> Option<(usize, MatchResult)> {
         if let Some(result) = self.exact_scanner_result(selected) {
-            return (Some((selected.pattern, result)), budget_killed);
+            return Some((selected.pattern, result));
         }
         let replay = if selected.pattern < self.entries.len() {
-            let (result, killed) =
-                self.match_entry_at(selected.pattern, line, selected.start, ctx, scratch, false);
-            budget_killed |= killed;
+            let result = self.match_entry_at(
+                selected.pattern,
+                line,
+                selected.start,
+                ctx,
+                scratch,
+                false,
+                budget,
+                search,
+            );
             #[cfg(test)]
             {
                 if self.force_regular_replay_failure == Some(selected.pattern) {
@@ -2451,47 +2702,21 @@ impl PatternSetMatcher {
                     && result.end <= line.len()
                     && line.is_char_boundary(result.end) =>
             {
-                (Some((selected.pattern, result)), budget_killed)
+                Some((selected.pattern, result))
             }
-            _ => {
-                // The frontier is a selector only. If exact replay of the
-                // selected regular candidate fails (or a future scanner bug
-                // picks a non-authoritative endpoint), fall back to the known
-                // exact reference traversal instead of reporting no match.
-                let (found, killed) = self.find_reference_with_buckets(
-                    line,
-                    from,
-                    ctx,
-                    scratch,
-                    &self.dispatch,
-                    self.start_prefilter.as_ref(),
-                    None,
-                );
-                (found, budget_killed | killed)
-            }
+            _ if search.is_stopped(budget) => None,
+            _ => self.find_reference_with_buckets(
+                line,
+                from,
+                ctx,
+                scratch,
+                &self.dispatch,
+                self.start_prefilter.as_ref(),
+                None,
+                budget,
+                search,
+            ),
         }
-    }
-
-    fn find_with_scanner(
-        &self,
-        line: &str,
-        from: usize,
-        ctx: AnchorContext,
-        scratch: &mut super::bytecode::BytecodeScratch,
-    ) -> Option<(Option<(usize, MatchResult)>, bool)> {
-        let scanner = self.scanner.as_ref()?;
-        let Some(selected) = scanner.find(line, from, ctx, scratch.scanner()) else {
-            return Some((None, false));
-        };
-        if let Some(result) = self.exact_scanner_result(selected) {
-            return Some((Some((selected.pattern, result)), false));
-        }
-        let (result, budget_killed) =
-            self.match_entry_at(selected.pattern, line, selected.start, ctx, scratch, false);
-        Some((
-            result.map(|result| (selected.pattern, result)),
-            budget_killed,
-        ))
     }
 
     /// The scanner's own result when it is provably the replay result: the
@@ -2506,9 +2731,10 @@ impl PatternSetMatcher {
             })
     }
 
-    /// Returns the winning entry plus whether any candidate attempt was cut
-    /// short by its execution budget. A budget kill means the scan is not
-    /// exact: callers must treat the result as degraded rather than complete.
+    /// Attempts one entry at `start`. An attempt cut short by its budget is
+    /// recorded on `search` (which drops the entry for the rest of the
+    /// search) and reads as no match here.
+    #[allow(clippy::too_many_arguments)]
     fn match_entry_at(
         &self,
         index: usize,
@@ -2517,36 +2743,47 @@ impl PatternSetMatcher {
         ctx: AnchorContext,
         scratch: &mut super::bytecode::BytecodeScratch,
         prevalidated: bool,
-    ) -> (Option<MatchResult>, bool) {
-        let Some(entry) = self.entries.get(index) else {
-            return (None, false);
-        };
-        let Some(pattern) = self.compiled.get(index) else {
-            return (None, false);
-        };
+        budget: &mut StepBudget,
+        search: &mut SetSearch,
+    ) -> Option<MatchResult> {
+        let entry = self.entries.get(index)?;
+        let pattern = self.compiled.get(index)?;
         match entry {
-            PatternEntry::Literal => (
-                match_literal_at(
+            PatternEntry::Literal => {
+                search.native_attempts += 1;
+                let literal = pattern
+                    .unanchored_literal()
+                    .expect("literal entry retains literal pattern");
+                if budget.charge(native_steps(literal.len())).is_err() {
+                    search.kill(index, self.entries.len());
+                    return None;
+                }
+                match_literal_at(line, start, literal)
+            }
+            PatternEntry::Matcher => {
+                let matcher = pattern.matcher();
+                if matcher.is_vm() {
+                    search.vm_attempts += 1;
+                } else {
+                    search.native_attempts += 1;
+                }
+                match matcher.find_at_for_selection_with_scratch(
                     line,
                     start,
-                    pattern
-                        .unanchored_literal()
-                        .expect("literal entry retains literal pattern"),
-                ),
-                false,
-            ),
-            PatternEntry::Matcher => match pattern.matcher().find_at_for_selection_with_scratch(
-                line,
-                start,
-                ctx,
-                pattern.needs_capture_replay_after_selection(),
-                scratch,
-                prevalidated,
-            ) {
-                Ok(result) => (result, false),
-                Err(super::FallbackError::BudgetExceeded { .. }) => (None, true),
-                Err(_) => (None, false),
-            },
+                    ctx,
+                    pattern.needs_capture_replay_after_selection(),
+                    scratch,
+                    prevalidated,
+                    budget,
+                ) {
+                    Ok(result) => result,
+                    Err(super::FallbackError::BudgetExceeded { .. }) => {
+                        search.kill(index, self.entries.len());
+                        None
+                    }
+                    Err(_) => None,
+                }
+            }
         }
     }
 
@@ -3296,26 +3533,80 @@ mod tests {
         let patterns = vec!["zzz".into(), r"(a|aa)+b(?=x)".into()];
         let set = PatternSetMatcher::new(&patterns).unwrap();
         let adversarial = format!("{}c", "a".repeat(40));
-        let (_, budget_killed) = set.find_with_context_and_scratch(
+        let mut budget = StepBudget::new(DEFAULT_SET_SEARCH_STEPS);
+        let search = set.find_with_context_and_scratch(
             &adversarial,
             0,
             AnchorContext::line_start(),
             &mut super::super::bytecode::BytecodeScratch::default(),
+            &mut budget,
         );
         assert!(
-            budget_killed,
+            search.budget_killed,
             "exponential candidate must surface its budget kill"
         );
+        assert_eq!(search.killed_entry, Some(1));
+        assert!(budget.used() > 0, "the killed attempt's steps are charged");
 
         // Benign inputs on the same set stay exact and unflagged.
-        let (found, budget_killed) = set.find_with_context_and_scratch(
+        let mut budget = StepBudget::new(DEFAULT_SET_SEARCH_STEPS);
+        let search = set.find_with_context_and_scratch(
             "zzz here",
             0,
             AnchorContext::line_start(),
             &mut super::super::bytecode::BytecodeScratch::default(),
+            &mut budget,
         );
-        assert!(found.is_some());
-        assert!(!budget_killed);
+        assert!(search.found.is_some());
+        assert!(!search.budget_killed);
+    }
+
+    #[test]
+    fn pattern_set_search_shares_one_budget_and_stops_when_it_runs_out() {
+        // Regression: every (entry, start) attempt used to get a fresh
+        // per-attempt budget and the search kept scanning after a kill, so
+        // one line could run for seconds while reporting no steps.
+        let patterns = [
+            r"(?=x{1})|(a|aa)+(?<=b)c",
+            r"(?=x{2})|(a|aa)+(?<=b)c",
+            "zzz",
+        ]
+        .map(str::to_owned);
+        let set = PatternSetMatcher::new(&patterns).unwrap();
+        let line = "a".repeat(8000);
+        let mut scratch = super::super::bytecode::BytecodeScratch::default();
+        scratch.begin_line(&line);
+        let limit = 3 * super::super::backtrack::DEFAULT_STEP_BUDGET / 2;
+        let mut budget = StepBudget::new(limit);
+        let search = set.find_with_context_and_scratch(
+            &line,
+            0,
+            AnchorContext::line_start(),
+            &mut scratch,
+            &mut budget,
+        );
+        assert!(search.budget_killed);
+        assert!(search.found.is_none());
+        assert_eq!(search.killed_entry, Some(0));
+        // The first entry's attempt hits its own cap and is dropped; the
+        // second one runs into the shared limit, which ends the search.
+        assert_eq!(budget.used(), limit);
+        assert!(budget.is_exhausted());
+        assert_eq!(search.vm_attempts, 2);
+
+        // A generous shared budget still drops each killed entry only once.
+        let mut budget = StepBudget::new(DEFAULT_SET_SEARCH_STEPS);
+        let search = set.find_with_context_and_scratch(
+            &line,
+            0,
+            AnchorContext::line_start(),
+            &mut scratch,
+            &mut budget,
+        );
+        assert!(search.budget_killed);
+        assert!(search.found.is_none());
+        assert_eq!(search.vm_attempts, 2);
+        assert!(budget.used() <= 2 * super::super::backtrack::DEFAULT_STEP_BUDGET + 64);
     }
 
     #[test]
@@ -3342,8 +3633,9 @@ mod tests {
                     from,
                     AnchorContext::line_start(),
                     &mut scratch,
+                    &mut StepBudget::new(DEFAULT_SET_SEARCH_STEPS),
                 )
-                .0,
+                .found,
             )
         };
         let fresh = |line: &str, from: usize| {
@@ -3411,6 +3703,44 @@ mod tests {
         let (idx, result) = set.find("A z", 0).unwrap();
         assert_eq!(idx, 0);
         assert_eq!(result.start..result.end, 0..1);
+    }
+
+    #[test]
+    fn scanner_selection_falls_back_when_replay_fails() {
+        // Regression: when the whole set ran on the scanner, a pick whose
+        // exact replay failed ended the search with no match, so the rest of
+        // the line lost its tokens.
+        let reference = |set: &PatternSetMatcher, line: &str| {
+            set.find_reference_with_buckets(
+                line,
+                0,
+                AnchorContext::line_start(),
+                &mut super::super::bytecode::BytecodeScratch::default(),
+                &set.dispatch,
+                set.start_prefilter.as_ref(),
+                None,
+                &mut StepBudget::new(DEFAULT_SET_SEARCH_STEPS),
+                &mut SetSearch::default(),
+            )
+            .map(summarize_match)
+        };
+
+        let mut set = PatternSetMatcher::new(&["(?i)a".to_owned(), "z".to_owned()]).unwrap();
+        assert!(set.scanner.is_some() && set.frontier.is_none());
+        set.force_regular_replay_failure_for(0);
+        let (idx, result) = set.find("A z", 0).unwrap();
+        assert_eq!((idx, result.start..result.end), (0, 0..1));
+
+        // The scanner folds U+212A KELVIN SIGN onto `k`; the authoritative
+        // word-set matcher does not, so its replay of the pick fails.
+        let set =
+            PatternSetMatcher::new(&[r"(?i)\b(?:key|kk|select|sum)\b".to_owned(), "zz".to_owned()])
+                .unwrap();
+        assert!(set.scanner.is_some() && set.frontier.is_none());
+        let line = "k\u{212A} zz";
+        let found = set.find(line, 0).map(summarize_match);
+        assert!(found.is_some());
+        assert_eq!(found, reference(&set, line));
     }
 
     #[test]
@@ -3516,8 +3846,9 @@ mod tests {
                         &set.dispatch,
                         set.start_prefilter.as_ref(),
                         None,
+                        &mut StepBudget::new(DEFAULT_SET_SEARCH_STEPS),
+                        &mut SetSearch::default(),
                     )
-                    .0
                     .map(summarize_match);
                 assert_eq!(actual, expected, "patterns={patterns:?} line={line:?}");
             }
@@ -3548,6 +3879,74 @@ mod tests {
                 .start,
             7
         );
+    }
+
+    #[test]
+    fn nix_uri_search_agrees_with_trying_every_start() {
+        // Every string of up to six bytes over the bytes the URI shape
+        // distinguishes, searched from every position.
+        let matcher = AutomataMatcher::new(NixUriMatcher::PATTERN).unwrap();
+        assert!(matches!(matcher.engine, NativeEngine::NixUri(_)));
+        let alphabet = b"a1-:/ <";
+        let mut lines = vec![String::new()];
+        for _ in 0..6 {
+            let longer: Vec<String> = lines
+                .iter()
+                .filter(|line| line.len() == lines.last().unwrap().len())
+                .flat_map(|line| {
+                    alphabet.iter().map(move |&byte| {
+                        let mut longer = line.clone();
+                        longer.push(byte as char);
+                        longer
+                    })
+                })
+                .collect();
+            lines.extend(longer);
+        }
+        for line in &lines {
+            for from in 0..=line.len() {
+                let expected =
+                    (from..line.len()).find_map(|start| NixUriMatcher.match_at(line, start));
+                assert_eq!(
+                    matcher.find(line, from, AnchorContext::default()),
+                    expected,
+                    "{line:?} from {from}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_searches_charge_the_bytes_they_read() {
+        let matcher = AutomataMatcher::new(NixUriMatcher::PATTERN).unwrap();
+        // A failed search reads the rest of the line.
+        let line = format!("{}: ", "a".repeat(1600));
+        let (result, steps) = matcher.find_report(&line, 0, ctx()).unwrap();
+        assert_eq!(result, None);
+        assert_eq!(steps, Some(1 + line.len() / NATIVE_BYTES_PER_STEP));
+        // A failed attempt reads the scheme run it starts.
+        let (result, steps) = matcher.find_report_at(&line, 800, ctx()).unwrap();
+        assert_eq!(result, None);
+        assert_eq!(steps, Some(1 + 801 / NATIVE_BYTES_PER_STEP));
+        // An attempt in a set search draws on its budget.
+        let mut scratch = super::super::bytecode::BytecodeScratch::default();
+        let mut budget = StepBudget::new(10);
+        assert!(matches!(
+            matcher.find_at_for_selection_with_scratch(
+                &line,
+                0,
+                ctx(),
+                false,
+                &mut scratch,
+                true,
+                &mut budget,
+            ),
+            Err(super::super::FallbackError::BudgetExceeded { .. })
+        ));
+        let literal = AutomataMatcher::new("abc").unwrap();
+        let (result, steps) = literal.find_report("xxxxabc", 1, ctx()).unwrap();
+        assert_eq!(result.map(|result| result.start..result.end), Some(4..7));
+        assert_eq!(steps, Some(1));
     }
 
     #[test]

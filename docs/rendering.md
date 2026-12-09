@@ -167,8 +167,9 @@ background too. Equal adjacent styles share SGR sequences; styles reset at
 logical line boundaries and at the end of output.
 
 Source control characters
-are sanitized by default, including ESC; horizontal tabs and logical line breaks
-are preserved. Disable `AnsiOptions::sanitize_control_characters` only for trusted
+are sanitized by default, including ESC; horizontal tabs and `\n` and `\r\n`
+line breaks are preserved. A bare `\r`, even at the end of the source, is shown
+as `␍`. Disable `AnsiOptions::sanitize_control_characters` only for trusted
 source. Use `render_ansi` for an existing structured document or
 `Highlighter::highlight_ansi_with_options` for a single-call path.
 

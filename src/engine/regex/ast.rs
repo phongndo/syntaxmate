@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Deref;
@@ -541,7 +542,15 @@ struct Parser<'a> {
     flags: RegexFlags,
     diagnostics: Vec<String>,
     first_diagnostic_position: Option<usize>,
+    /// Last `char_index` answer as (byte, scalar) offsets, so diagnostics
+    /// reported in source order count each scalar once.
+    char_cursor: Cell<(usize, usize)>,
+    /// AST nesting level of the construct being parsed: enclosing groups,
+    /// classes, and bare option changes, which scope the rest of their
+    /// group one level deeper.
     depth: usize,
+    /// Deepest level reached inside the atom `parse_repeat` is reading.
+    peak: usize,
     /// Set once a reversed interval (`{n,m}`, n > m) has been read; only
     /// such patterns have their possessive repeats relaxed, leaving the
     /// shapes that dedicated possessive fast paths recognize untouched.
@@ -554,7 +563,21 @@ struct Parser<'a> {
 /// for callers using small worker-thread stacks. Bundled grammars stay below
 /// 32 levels; exceeding this limit degrades the over-deep construct to a
 /// never-matching node instead of aborting the process.
+///
+/// Groups, classes, and bare option changes such as `(?i)` each add a level.
+/// So does every quantifier after the first in a chain like `a**` or
+/// `a{2}{3}`, which nests one repeat inside the next.
 const MAX_PARSE_DEPTH: usize = 128;
+
+/// Nesting of one quantifier chain in `parse_repeat`.
+struct QuantifierChain {
+    /// Level of the outermost repeat so far, counting from the root.
+    height: usize,
+    /// Repeats wrapped around the atom so far.
+    repeats: usize,
+    /// The chain went past [`MAX_PARSE_DEPTH`]; the rest of it is skipped.
+    too_deep: bool,
+}
 
 impl<'a> Parser<'a> {
     fn new(source: &'a str) -> Self {
@@ -572,7 +595,9 @@ impl<'a> Parser<'a> {
             flags: RegexFlags::default(),
             diagnostics: Vec::new(),
             first_diagnostic_position: None,
+            char_cursor: Cell::new((0, 0)),
             depth: 0,
+            peak: 0,
             reversed_interval: false,
         }
     }
@@ -719,7 +744,13 @@ impl<'a> Parser<'a> {
     fn parse_repeat(&mut self) -> Ast {
         let active_flags = self.flags;
         let atom_is_group = self.peek() == Some('(');
+        let outer_peak = std::mem::replace(&mut self.peak, self.depth);
         let mut node = self.parse_atom();
+        let mut chain = QuantifierChain {
+            height: self.peak,
+            repeats: 0,
+            too_deep: false,
+        };
         // Bare option groups such as `(?i)` affect the remainder of the
         // enclosing subexpression. Snapshot those options on consuming atoms.
         // Groups and lookarounds snapshot their children while parsing, so an
@@ -768,14 +799,14 @@ impl<'a> Parser<'a> {
             // quantifier, not a modifier. C++ documentation comments rely on
             // `^\s+{1,0}(//[!/]+)` matching at column zero.
             if let Some(upper) = max.filter(|upper| *upper < min) {
-                node = Ast::Repeat {
+                node = self.wrap_repeat(node, &mut chain, |node| Ast::Repeat {
                     node: Box::new(node),
                     min: upper,
                     max: Some(min),
                     greedy: true,
                     possessive: true,
                     atomic: false,
-                };
+                });
                 self.features.possessive_or_atomic = true;
                 self.reversed_interval = true;
                 continue;
@@ -786,22 +817,22 @@ impl<'a> Parser<'a> {
             // grammars rely on this, notably LaTeX hyperlink argument rules.
             if is_braced_exact && self.peek() == Some('?') {
                 self.bump();
-                let exact = Ast::Repeat {
+                let exact = self.wrap_repeat(node, &mut chain, |node| Ast::Repeat {
                     node: Box::new(node),
                     min,
                     max,
                     greedy: true,
                     possessive: false,
                     atomic: false,
-                };
-                node = Ast::Repeat {
+                });
+                node = self.wrap_repeat(exact, &mut chain, |exact| Ast::Repeat {
                     node: Box::new(exact),
                     min: 0,
                     max: Some(1),
                     greedy: true,
                     possessive: false,
                     atomic: false,
-                };
+                });
                 continue;
             }
             let mut greedy = true;
@@ -816,16 +847,46 @@ impl<'a> Parser<'a> {
                 possessive = true;
                 self.features.possessive_or_atomic = true;
             }
-            node = Ast::Repeat {
+            node = self.wrap_repeat(node, &mut chain, |node| Ast::Repeat {
                 node: Box::new(node),
                 min,
                 max,
                 greedy,
                 possessive,
                 atomic: false,
-            };
+            });
         }
+        self.peak = outer_peak.max(chain.height);
         node
+    }
+
+    /// Wraps `node` in the next repeat of `chain`. The first repeat around an
+    /// atom is within the nesting a group level already allows; each later
+    /// one nests a level deeper. Past [`MAX_PARSE_DEPTH`] the whole chain
+    /// becomes a never-matching node, and its remaining quantifiers are read
+    /// without building ever deeper repeats.
+    fn wrap_repeat(
+        &mut self,
+        node: Ast,
+        chain: &mut QuantifierChain,
+        repeat: impl FnOnce(Ast) -> Ast,
+    ) -> Ast {
+        if chain.too_deep {
+            return node;
+        }
+        chain.repeats += 1;
+        if chain.repeats > 1 {
+            chain.height += 1;
+        }
+        if chain.height > MAX_PARSE_DEPTH {
+            chain.too_deep = true;
+            self.diagnostic(
+                self.char_index(self.pos),
+                "maximum quantifier nesting depth exceeded".to_string(),
+            );
+            return Ast::Unsupported("nesting too deep".to_string());
+        }
+        repeat(node)
     }
 
     fn parse_atom(&mut self) -> Ast {
@@ -942,9 +1003,19 @@ impl<'a> Parser<'a> {
             );
             return Ast::Unsupported("nesting too deep".to_string());
         }
+        let outer = self.depth;
         self.depth += 1;
+        self.peak = self.peak.max(self.depth);
         let parsed = self.parse_group_inner();
-        self.depth -= 1;
+        // Option changes inside the group deepened only its own remainder.
+        self.depth = outer;
+        // A bare option change scopes the rest of the enclosing group, which
+        // `normalize_flag_changes` nests one level deeper; past the limit the
+        // next one is rejected like any over-deep group.
+        if flag_change_flags(&parsed).is_some() {
+            self.depth += 1;
+            self.peak = self.peak.max(self.depth);
+        }
         parsed
     }
 
@@ -1210,6 +1281,7 @@ impl<'a> Parser<'a> {
             return CharClass::default();
         }
         self.depth += 1;
+        self.peak = self.peak.max(self.depth);
         let parsed = self.parse_class_body_inner();
         self.depth -= 1;
         parsed
@@ -1654,8 +1726,16 @@ impl<'a> Parser<'a> {
     }
 
     /// Scalar index of a byte offset; diagnostics report scalar positions.
+    /// Counts on from the previous answer when `byte` is not before it, so
+    /// a pattern with a diagnostic at every scalar stays linear.
     fn char_index(&self, byte: usize) -> usize {
-        self.source[..byte].chars().count()
+        let (from, chars) = match self.char_cursor.get() {
+            (cursor, chars) if cursor <= byte => (cursor, chars),
+            _ => (0, 0),
+        };
+        let index = chars + self.source[from..byte].chars().count();
+        self.char_cursor.set((byte, index));
+        index
     }
 
     #[inline]
@@ -2203,6 +2283,98 @@ mod tests {
             .join()
             .expect("small-stack parser thread does not overflow");
         assert_eq!(parsed_depth, MAX_PARSE_DEPTH - 2);
+    }
+
+    /// Parses and analyzes `pattern` on a 2 MiB thread, as a worker would.
+    fn parse_on_small_stack(pattern: String) -> ParsedRegex {
+        std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || {
+                let parsed = parse(&pattern);
+                parsed.initialize_analysis();
+                parsed
+            })
+            .expect("small-stack parser thread starts")
+            .join()
+            .expect("small-stack parser thread does not overflow")
+    }
+
+    fn has_depth_diagnostic(parsed: &ParsedRegex) -> bool {
+        parsed
+            .diagnostics
+            .iter()
+            .any(|note| note.contains("nesting depth"))
+    }
+
+    #[test]
+    fn quantifier_chains_count_toward_the_nesting_limit() {
+        // Regression: each quantifier in a chain nests the repeat before it,
+        // so `a****...` and `a{2}{2}...` built ASTs deep enough to overflow
+        // the stack of every recursive pass over them.
+        for pattern in [
+            format!("a{}", "*".repeat(4000)),
+            format!("a{}", "{2}".repeat(20_000)),
+            format!("a{}", "{2}?".repeat(20_000)),
+            format!("(?:x{})b", "+?".repeat(4000)),
+            format!("{}a{}{}", "(".repeat(100), ")".repeat(100), "*".repeat(100)),
+            format!("{}a{}{}", "(".repeat(100), "*".repeat(100), ")".repeat(100)),
+        ] {
+            let parsed = parse_on_small_stack(pattern.clone());
+            assert!(has_depth_diagnostic(&parsed), "{:.40}", pattern);
+            assert_eq!(
+                parsed
+                    .diagnostics
+                    .iter()
+                    .filter(|note| note.contains("quantifier"))
+                    .count(),
+                1,
+                "one diagnostic per chain"
+            );
+        }
+        // Chains a real grammar writes stay exact.
+        for pattern in ["a**", "a{2}{3}", r"\s+{1,0}", "a{2}?b", "(?:a+)?+"] {
+            let parsed = parse(pattern);
+            assert!(parsed.diagnostics.is_empty(), "{pattern}");
+        }
+        // Every quantifier after the first is a level, so a top-level chain
+        // may be one longer than the limit.
+        let fits = format!("a{}", "*".repeat(MAX_PARSE_DEPTH + 1));
+        assert!(parse_on_small_stack(fits).diagnostics.is_empty());
+        let over = format!("a{}", "*".repeat(MAX_PARSE_DEPTH + 2));
+        assert!(has_depth_diagnostic(&parse_on_small_stack(over)));
+    }
+
+    #[test]
+    fn repeated_option_changes_count_toward_the_nesting_limit() {
+        // Each bare `(?i)` scopes the rest of its group, which
+        // `normalize_flag_changes` nests one level deeper.
+        for pattern in [
+            format!("a{}", "(?i)".repeat(20_000)),
+            format!("{}a", "(?i)b|".repeat(20_000)),
+            format!("({}a)", "(?-i)a".repeat(20_000)),
+        ] {
+            let parsed = parse_on_small_stack(pattern.clone());
+            assert!(has_depth_diagnostic(&parsed), "{:.40}", pattern);
+        }
+        let parsed = parse(&format!("a{}b", "(?i)(?-i)".repeat(10)));
+        assert!(parsed.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn diagnostics_positions_stay_linear_and_exact() {
+        // Regression: each diagnostic recounted scalars from the start of the
+        // pattern, so a megabyte of stray `)` took seconds to parse.
+        let started = std::time::Instant::now();
+        let parsed = parse(&"é)".repeat(500_000));
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert_eq!(parsed.diagnostics.len(), 500_000);
+        assert_eq!(parsed.diagnostics[0], "unmatched ')' at char 1");
+        assert_eq!(parsed.diagnostics[499_999], "unmatched ')' at char 999999");
+        // Out-of-order queries still count from the start.
+        let parser = Parser::new("aé)b");
+        assert_eq!(parser.char_index(4), 3);
+        assert_eq!(parser.char_index(1), 1);
+        assert_eq!(parser.char_index(3), 2);
     }
 
     #[test]

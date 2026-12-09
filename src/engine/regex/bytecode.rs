@@ -35,6 +35,10 @@ type VmSlot = u32;
 
 const INVALID_PROGRAM_COUNTER: ProgramCounter = ProgramCounter::MAX;
 const UNBOUNDED_COUNT: u32 = u32::MAX;
+/// `ScanRepeat` iterations charged as one step. An iteration is one class
+/// or literal test with no backtracking bookkeeping, far cheaper than an
+/// instruction, but a scan can cover the whole line from every start.
+const SCAN_ITERATIONS_PER_STEP: usize = 16;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Program {
@@ -1703,6 +1707,7 @@ impl Program {
         let Some(end) = self.execute_capture_slots(line, start, ctx, budget, scratch)? else {
             return Ok(None);
         };
+        budget.charge_captures(self.capture_layout.len())?;
         let mut captures = vec![None; self.capture_layout.len()];
         for (slot, capture) in captures.iter_mut().enumerate() {
             *capture = if slot == 0 {
@@ -1726,6 +1731,7 @@ impl Program {
         scratch: &mut BytecodeScratch,
     ) -> Result<Option<usize>, BudgetExceeded> {
         scratch.reset(arena_index(self.repeat_slots), self.capture_layout.len());
+        budget.charge_captures(self.capture_layout.len())?;
         let mut pc = self.entry;
         let mut position = start;
 
@@ -2124,6 +2130,9 @@ impl Program {
                     next,
                 } => {
                     let (count, cursor) = self.scan_forward(*node, *flags, *bounds, line, position);
+                    // The instruction step above covers the first few
+                    // iterations; a long scan pays for the rest.
+                    budget.charge(count as usize / SCAN_ITERATIONS_PER_STEP)?;
                     if *give_back && count > bounds.min {
                         scratch.backtrack.push(backtrack_frame(
                             scratch,

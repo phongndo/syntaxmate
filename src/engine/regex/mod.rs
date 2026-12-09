@@ -201,6 +201,8 @@ impl RegexMatcher {
         }
     }
 
+    /// Searches from `from`, reporting the steps a budgeted matcher used. A
+    /// search cut short by its step budget is an error, never a plain miss.
     pub fn find_report(
         &self,
         line: &str,
@@ -208,10 +210,12 @@ impl RegexMatcher {
         ctx: AnchorContext,
     ) -> Result<(Option<MatchResult>, Option<usize>), FallbackError> {
         match self {
-            Self::Automata(matcher) => Ok((matcher.find(line, from, ctx), None)),
-            Self::Fallback(matcher) => matcher
-                .try_find(line, from, ctx)
-                .map(|report| (report.result, Some(report.steps))),
+            Self::Automata(matcher) => matcher.find_report(line, from, ctx),
+            Self::Fallback(matcher) => matcher.try_find(line, from, ctx).map(|report| {
+                let steps =
+                    report.steps + dfa::search_span_steps(line, from, report.result.as_ref());
+                (report.result, Some(steps))
+            }),
         }
     }
 
@@ -223,9 +227,15 @@ impl RegexMatcher {
     ) -> Result<(Option<MatchResult>, Option<usize>), FallbackError> {
         match self {
             Self::Automata(matcher) => matcher.find_report_for_selection(line, from, ctx),
-            Self::Fallback(matcher) => matcher
-                .try_find_for_selection(line, from, ctx)
-                .map(|report| (report.result, Some(report.steps))),
+            Self::Fallback(matcher) => {
+                matcher
+                    .try_find_for_selection(line, from, ctx)
+                    .map(|report| {
+                        let steps = report.steps
+                            + dfa::search_span_steps(line, from, report.result.as_ref());
+                        (report.result, Some(steps))
+                    })
+            }
         }
     }
 
@@ -257,6 +267,7 @@ impl RegexMatcher {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn find_at_for_selection_with_scratch(
         &self,
         line: &str,
@@ -265,6 +276,7 @@ impl RegexMatcher {
         materialize_specialized_captures: bool,
         scratch: &mut bytecode::BytecodeScratch,
         prevalidated: bool,
+        budget: &mut backtrack::StepBudget,
     ) -> Result<Option<MatchResult>, FallbackError> {
         match self {
             Self::Automata(matcher) => matcher.find_at_for_selection_with_scratch(
@@ -274,10 +286,20 @@ impl RegexMatcher {
                 materialize_specialized_captures,
                 scratch,
                 prevalidated,
+                budget,
             ),
             Self::Fallback(matcher) => matcher
-                .try_find_at_for_selection(line, start, ctx, scratch, prevalidated)
+                .try_find_at_for_selection(line, start, ctx, scratch, prevalidated, budget)
                 .map(|report| report.result),
+        }
+    }
+
+    /// Whether attempts run on the budgeted VM rather than a native
+    /// specialization. Diagnostics count the two kinds separately.
+    pub(crate) fn is_vm(&self) -> bool {
+        match self {
+            Self::Automata(matcher) => matcher.is_vm(),
+            Self::Fallback(_) => true,
         }
     }
 }
@@ -472,8 +494,15 @@ impl CompiledPattern {
                 }));
             }
         };
+        // The result holds a slot for every group, not only the live ones.
+        let slots = self.parsed.capture_count as usize + 1;
+        if end.is_some() && budget.charge_captures(slots).is_err() {
+            return Some(Err(FallbackError::BudgetExceeded {
+                steps: budget.used(),
+            }));
+        }
         let result = end.map(|end| {
-            capture_buffer.resize(self.parsed.capture_count as usize + 1, None);
+            capture_buffer.resize(slots, None);
             program.copy_capture_slots_into(start, end, scratch, capture_buffer);
             MatchResult {
                 start,
@@ -533,16 +562,17 @@ mod tests {
             // successful program's captures may escape selection.
             for text in ["!?", line, "", line] {
                 scratch.begin_line(text);
-                let (selected, degraded) = set.find_with_context_and_scratch(
+                let search = set.find_with_context_and_scratch(
                     text,
                     0,
                     AnchorContext::line_start(),
                     &mut scratch,
+                    &mut backtrack::StepBudget::new(backtrack::DEFAULT_STEP_BUDGET),
                 );
-                assert!(!degraded);
+                assert!(!search.budget_killed);
                 let expected = RegexMatcher::new(source).find(text, 0, AnchorContext::line_start());
                 assert_eq!(
-                    selected.map(|(_, result)| result),
+                    search.found.map(|(_, result)| result),
                     expected,
                     "{source:?} on {text:?}"
                 );

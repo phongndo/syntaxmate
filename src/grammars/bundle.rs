@@ -11,9 +11,31 @@ use std::{borrow::Cow, collections::BTreeMap, path::Path};
 use crate::engine::{
     grammar::CompiledGrammar,
     grammar_closure::{AvailabilityStep, ClosureMemberTraits, MAX_AVAILABILITY_STEPS},
-    grammar_ir::decode_compiled_grammar,
+    grammar_ir::{
+        GrammarIrError, MAX_DECODED_GRAMMAR_HEAP, decode_compiled_grammar,
+        decode_compiled_grammar_within,
+    },
     state::{GrammarId, RuleId},
 };
+
+// Limits on decoding caller-supplied bundles, documented on
+// `Catalog::from_static`. Each is checked before the allocation it bounds.
+
+/// Languages, grammar blobs and license records in one bundle.
+const MAX_ENTRIES: usize = 4096;
+/// Compiled IR of one grammar or walk skeleton, once inflated.
+const MAX_GRAMMAR_IR_BYTES: usize = 16 * 1024 * 1024;
+/// Compiled IR of every grammar together, once inflated.
+const MAX_TOTAL_IR_BYTES: usize = 256 * 1024 * 1024;
+/// Heap of every grammar and walk skeleton decoded by validation together;
+/// see `grammar_ir::MAX_DECODED_GRAMMAR_HEAP` for one. The bundled grammars
+/// are charged about 28 MiB in all.
+const MAX_TOTAL_DECODED_HEAP: usize = 256 * 1024 * 1024;
+/// Heap of decoded metadata: language, blob and license records with their
+/// strings, closures and availability steps. A four-byte string reference
+/// decodes to a copy of the string, so the input size alone does not bound
+/// it; this keeps it within the largest accepted input.
+const MAX_METADATA_HEAP: usize = 64 * 1024 * 1024;
 
 pub const MAGIC: &[u8; 4] = b"MRKB";
 pub const FORMAT_VERSION: u16 = 4;
@@ -218,6 +240,23 @@ pub enum BundleError {
     BadGrammarGraph(u32),
 }
 
+/// Heap that metadata decoding may still allocate, charged before each
+/// allocation.
+struct MetadataHeap(usize);
+
+impl MetadataHeap {
+    fn charge(&mut self, bytes: usize) -> Result<(), BundleError> {
+        self.0 = self.0.checked_sub(bytes).ok_or(BundleError::BadMetadata(
+            "decoded metadata exceeds the heap limit",
+        ))?;
+        Ok(())
+    }
+
+    fn charge_items<T>(&mut self, count: usize) -> Result<(), BundleError> {
+        self.charge(count.saturating_mul(size_of::<T>()))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BundleGrammarRegistry {
     bundle: Bundle,
@@ -290,6 +329,9 @@ impl GrammarBlob {
 
     pub fn decoded_bytes(&self) -> Result<Cow<'_, [u8]>, BundleError> {
         match self.codec {
+            CODEC_NONE if self.bytes.len() != self.raw_len as usize => Err(
+                BundleError::BadMetadata("uncompressed grammar length differs from raw length"),
+            ),
             CODEC_NONE => Ok(Cow::Borrowed(&self.bytes)),
             CODEC_DEFLATE_ZLIB => {
                 // The recorded length sizes the output exactly: no growth
@@ -335,25 +377,31 @@ impl Bundle {
         if header.format_version != FORMAT_VERSION {
             return Err(BundleError::UnsupportedVersion(header.format_version));
         }
+        let heap = &mut MetadataHeap(MAX_METADATA_HEAP);
         let strings =
             decode_string_table(store_bytes(section(bytes, &sections, SECTION_STRINGS)?))?;
         let scopes = decode_scope_table(
             store_bytes(section(bytes, &sections, SECTION_SCOPES)?),
             &strings,
         )?;
-        let languages =
-            decode_language_table(section(bytes, &sections, SECTION_LANGUAGES)?, &strings)?;
+        let languages = decode_language_table(
+            section(bytes, &sections, SECTION_LANGUAGES)?,
+            &strings,
+            heap,
+        )?;
         let grammar_blobs = decode_grammar_blobs(
             section(bytes, &sections, SECTION_GRAMMAR_BLOBS)?,
             &strings,
             &store_bytes,
+            heap,
         )?;
         let licenses =
-            decode_license_table(section(bytes, &sections, SECTION_LICENSES)?, &strings)?;
+            decode_license_table(section(bytes, &sections, SECTION_LICENSES)?, &strings, heap)?;
         let grammar_graphs = decode_grammar_graphs(
             section(bytes, &sections, SECTION_GRAMMAR_GRAPHS)?,
             grammar_blobs.len(),
             store_bytes,
+            heap,
         )?;
         Ok(Self {
             source_hash: header.source_hash,
@@ -368,9 +416,19 @@ impl Bundle {
     }
 
     /// Validate caller-provided assets before exposing them through a catalog.
+    ///
+    /// Parsing has already bounded entry counts, metadata and encoded IR
+    /// sizes; this decodes every grammar and walk skeleton once, within the
+    /// per-grammar and total decoded-heap limits.
     pub(crate) fn validate(&self) -> Result<(), BundleError> {
+        self.validate_within(MAX_TOTAL_DECODED_HEAP).map(|_| ())
+    }
+
+    /// [`Self::validate`] with a total decoded-heap budget of `total_heap`
+    /// bytes; returns the heap charged.
+    fn validate_within(&self, total_heap: usize) -> Result<usize, BundleError> {
         let bad = BundleError::BadMetadata;
-        if self.grammar_blobs.len() > 4096 || self.languages.len() > 4096 {
+        if self.grammar_blobs.len() > MAX_ENTRIES || self.languages.len() > MAX_ENTRIES {
             return Err(bad("catalog exceeds 4096 grammars or languages"));
         }
         let mut ids = std::collections::BTreeSet::new();
@@ -392,26 +450,24 @@ impl Bundle {
                 return Err(BundleError::BadLicenseId(entry.license));
             }
         }
-        let mut total = 0usize;
+        let mut heap = total_heap;
         for (index, blob) in self.grammar_blobs.iter().enumerate() {
-            total = total.saturating_add(blob.raw_len as usize);
-            if blob.raw_len > 16 * 1024 * 1024 || total > 256 * 1024 * 1024 {
-                return Err(bad("decoded grammar size exceeds validation limit"));
+            if blob.flags != GRAMMAR_BLOB_COMPILED_IR {
+                return Err(BundleError::BadGrammarFlags {
+                    language: blob.language.clone(),
+                    flags: blob.flags,
+                });
             }
-            let grammar = blob.compiled_grammar(GrammarId(0))?;
+            let grammar = decode_charged(&blob.decoded_bytes()?, &blob.language, &mut heap)?;
             if grammar.scope_name != blob.scope_name {
                 return Err(bad("grammar root scope mismatch"));
             }
+            drop(grammar);
             if let Some(skeleton) = &self.grammar_graphs[index].repository_walk_skeleton {
-                decode_compiled_grammar(GrammarId(0), skeleton).map_err(|error| {
-                    BundleError::GrammarIr {
-                        language: blob.language.clone(),
-                        message: error.to_string(),
-                    }
-                })?;
+                decode_charged(skeleton, &blob.language, &mut heap)?;
             }
         }
-        Ok(())
+        Ok(total_heap - heap)
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -696,18 +752,49 @@ fn optional_string_id(strings: &[String], value: Option<&str>) -> u32 {
     value.map_or(NO_STRING, |value| string_id(strings, value))
 }
 
-fn string_by_id(strings: &StringTable, id: u32) -> Result<String, BundleError> {
-    strings
-        .get(id)
-        .map(str::to_owned)
-        .ok_or(BundleError::BadStringId(id))
+/// Decodes compiled IR within the per-grammar heap limit and what is left of
+/// the `total` validation budget, deducting the heap it was charged.
+fn decode_charged(
+    bytes: &[u8],
+    language: &str,
+    total: &mut usize,
+) -> Result<CompiledGrammar, BundleError> {
+    let limit = (*total).min(MAX_DECODED_GRAMMAR_HEAP);
+    let (grammar, used) = decode_compiled_grammar_within(GrammarId(0), bytes, limit).map_err(
+        |error| match error {
+            GrammarIrError::HeapLimitExceeded(_) if limit < MAX_DECODED_GRAMMAR_HEAP => {
+                BundleError::BadMetadata("decoded grammars exceed the total heap limit")
+            }
+            error => BundleError::GrammarIr {
+                language: language.to_owned(),
+                message: error.to_string(),
+            },
+        },
+    )?;
+    *total -= used;
+    Ok(grammar)
 }
 
-fn optional_string_by_id(strings: &StringTable, id: u32) -> Result<Option<String>, BundleError> {
+/// Copies a table string, charging the copy to `heap`.
+fn string_by_id(
+    strings: &StringTable,
+    id: u32,
+    heap: &mut MetadataHeap,
+) -> Result<String, BundleError> {
+    let value = strings.get(id).ok_or(BundleError::BadStringId(id))?;
+    heap.charge(value.len())?;
+    Ok(value.to_owned())
+}
+
+fn optional_string_by_id(
+    strings: &StringTable,
+    id: u32,
+    heap: &mut MetadataHeap,
+) -> Result<Option<String>, BundleError> {
     if id == NO_STRING {
         Ok(None)
     } else {
-        string_by_id(strings, id).map(Some)
+        string_by_id(strings, id, heap).map(Some)
     }
 }
 
@@ -825,20 +912,22 @@ fn encode_language_table(languages: &[LanguageEntry], strings: &[String]) -> Vec
 fn decode_language_table(
     bytes: &[u8],
     strings: &StringTable,
+    heap: &mut MetadataHeap,
 ) -> Result<Vec<LanguageEntry>, BundleError> {
     let mut cursor = Cursor::new(bytes, "language table");
-    let count = cursor.count(32)?;
-    let mut languages = Vec::with_capacity(count as usize);
+    let count = cursor.entry_count(32)?;
+    heap.charge_items::<LanguageEntry>(count)?;
+    let mut languages = Vec::with_capacity(count);
     for _ in 0..count {
         languages.push(LanguageEntry {
-            canonical: string_by_id(strings, cursor.u32()?)?,
-            scope_name: string_by_id(strings, cursor.u32()?)?,
+            canonical: string_by_id(strings, cursor.u32()?, heap)?,
+            scope_name: string_by_id(strings, cursor.u32()?, heap)?,
             grammar_blob: cursor.u32()?,
             license: cursor.u32()?,
-            first_line_pattern: optional_string_by_id(strings, cursor.u32()?)?,
-            aliases: read_string_id_vec(&mut cursor, strings)?,
-            extensions: read_string_id_vec(&mut cursor, strings)?,
-            basenames: read_string_id_vec(&mut cursor, strings)?,
+            first_line_pattern: optional_string_by_id(strings, cursor.u32()?, heap)?,
+            aliases: read_string_id_vec(&mut cursor, strings, heap)?,
+            extensions: read_string_id_vec(&mut cursor, strings, heap)?,
+            basenames: read_string_id_vec(&mut cursor, strings, heap)?,
         });
     }
     cursor.finish()?;
@@ -868,14 +957,24 @@ fn encode_grammar_blobs(blobs: &[GrammarBlob], strings: &[String]) -> Vec<u8> {
     records
 }
 
+/// Decodes blob records, then copies (or borrows) their payloads.
+///
+/// Before any payload is stored, every record must name its own range of the
+/// section after the record table, in record order, and declare an inflated
+/// size within the per-grammar and total IR limits that, for an uncompressed
+/// payload, is its actual length. Overlapping records would otherwise copy
+/// one payload once each, and an understated length would bypass the limits.
 fn decode_grammar_blobs<'a>(
     bytes: &'a [u8],
     strings: &StringTable,
     store_bytes: impl Fn(&'a [u8]) -> Cow<'static, [u8]>,
+    heap: &mut MetadataHeap,
 ) -> Result<Vec<GrammarBlob>, BundleError> {
     let mut cursor = Cursor::new(bytes, "grammar blobs");
-    let count = cursor.count(48)?;
-    let mut records = Vec::with_capacity(count as usize);
+    let count = cursor.entry_count(48)?;
+    heap.charge_items::<(u32, u32, u32, u32, u32, usize, usize, u32, u32, u32)>(count)?;
+    heap.charge_items::<GrammarBlob>(count)?;
+    let mut records = Vec::with_capacity(count);
     for _ in 0..count {
         records.push((
             cursor.u32()?,
@@ -883,12 +982,37 @@ fn decode_grammar_blobs<'a>(
             cursor.u32()?,
             cursor.u32()?,
             cursor.u32()?,
-            cursor.u64()? as usize,
-            cursor.u64()? as usize,
+            cursor.usize()?,
+            cursor.usize()?,
             cursor.u32()?,
             cursor.u32()?,
             cursor.u32()?,
         ));
+    }
+    let mut payload_end = cursor.cursor;
+    let mut total_ir = 0usize;
+    for &(_, _, codec, _, raw_len, offset, len, ..) in &records {
+        let end = offset
+            .checked_add(len)
+            .filter(|end| *end <= bytes.len())
+            .ok_or(BundleError::Truncated("grammar blob payload"))?;
+        if offset < payload_end {
+            return Err(BundleError::BadMetadata(
+                "grammar blob payloads overlap or are out of order",
+            ));
+        }
+        payload_end = end;
+        if codec == CODEC_NONE && len != raw_len as usize {
+            return Err(BundleError::BadMetadata(
+                "uncompressed grammar length differs from raw length",
+            ));
+        }
+        total_ir = total_ir.saturating_add(raw_len as usize);
+        if raw_len as usize > MAX_GRAMMAR_IR_BYTES || total_ir > MAX_TOTAL_IR_BYTES {
+            return Err(BundleError::BadMetadata(
+                "decoded grammar size exceeds validation limit",
+            ));
+        }
     }
     let mut blobs = Vec::with_capacity(records.len());
     for (
@@ -904,12 +1028,9 @@ fn decode_grammar_blobs<'a>(
         fallback_count,
     ) in records
     {
-        if offset.checked_add(len).is_none_or(|end| end > bytes.len()) {
-            return Err(BundleError::Truncated("grammar blob payload"));
-        }
         blobs.push(GrammarBlob {
-            language: string_by_id(strings, language)?,
-            scope_name: string_by_id(strings, scope_name)?,
+            language: string_by_id(strings, language, heap)?,
+            scope_name: string_by_id(strings, scope_name, heap)?,
             codec,
             flags,
             raw_len,
@@ -982,12 +1103,14 @@ fn decode_grammar_graphs<'a>(
     bytes: &'a [u8],
     blob_count: usize,
     store_bytes: impl Fn(&'a [u8]) -> Cow<'static, [u8]>,
+    heap: &mut MetadataHeap,
 ) -> Result<Vec<GrammarGraph>, BundleError> {
     let mut cursor = Cursor::new(bytes, "grammar graphs");
     let count = cursor.u32()? as usize;
     if count != blob_count {
         return Err(BundleError::BadGrammarGraph(count as u32));
     }
+    heap.charge_items::<GrammarGraph>(count)?;
     let mut graphs = Vec::with_capacity(count);
     for root in 0..count {
         let bad = || BundleError::BadGrammarGraph(root as u32);
@@ -995,6 +1118,7 @@ fn decode_grammar_graphs<'a>(
         if member_count > blob_count {
             return Err(bad());
         }
+        heap.charge_items::<ClosureMember>(member_count)?;
         let mut closure = Vec::with_capacity(member_count);
         for _ in 0..member_count {
             let value = cursor.u32()?;
@@ -1020,6 +1144,13 @@ fn decode_grammar_graphs<'a>(
             return Err(bad());
         }
         let skeleton_len = cursor.u32()?;
+        // A skeleton is compiled IR, decoded by validation and at runtime, so
+        // it has the per-grammar IR limit; its decoded heap is charged by
+        // validation. Its bytes are this section's own, so storing them
+        // copies at most the input.
+        if skeleton_len != NO_SKELETON && skeleton_len as usize > MAX_GRAMMAR_IR_BYTES {
+            return Err(bad());
+        }
         let repository_walk_skeleton = (skeleton_len != NO_SKELETON)
             .then(|| cursor.bytes(skeleton_len as usize).map(&store_bytes))
             .transpose()?;
@@ -1030,6 +1161,7 @@ fn decode_grammar_graphs<'a>(
             if step_count as usize > MAX_AVAILABILITY_STEPS {
                 return Err(bad());
             }
+            heap.charge_items::<AvailabilityStep>(step_count as usize)?;
             let mut steps = Vec::with_capacity(step_count as usize);
             for _ in 0..step_count {
                 let value = cursor.u32()?;
@@ -1037,6 +1169,7 @@ fn decode_grammar_graphs<'a>(
                     AvailabilityStep::Rule(RuleId(value))
                 } else {
                     let name = cursor.bytes((value & !AVAILABILITY_REPOSITORY) as usize)?;
+                    heap.charge(name.len())?;
                     AvailabilityStep::Repository(
                         std::str::from_utf8(name)
                             .map_err(|_| BundleError::BadUtf8)?
@@ -1073,18 +1206,20 @@ fn encode_license_table(licenses: &[LicenseEntry], strings: &[String]) -> Vec<u8
 fn decode_license_table(
     bytes: &[u8],
     strings: &StringTable,
+    heap: &mut MetadataHeap,
 ) -> Result<Vec<LicenseEntry>, BundleError> {
     let mut cursor = Cursor::new(bytes, "license table");
-    let count = cursor.count(24)?;
-    let mut licenses = Vec::with_capacity(count as usize);
+    let count = cursor.entry_count(24)?;
+    heap.charge_items::<LicenseEntry>(count)?;
+    let mut licenses = Vec::with_capacity(count);
     for _ in 0..count {
         licenses.push(LicenseEntry {
-            language: string_by_id(strings, cursor.u32()?)?,
-            source_path: string_by_id(strings, cursor.u32()?)?,
-            upstream_url: string_by_id(strings, cursor.u32()?)?,
-            spdx_id: string_by_id(strings, cursor.u32()?)?,
-            license_text: string_by_id(strings, cursor.u32()?)?,
-            source_revision: string_by_id(strings, cursor.u32()?)?,
+            language: string_by_id(strings, cursor.u32()?, heap)?,
+            source_path: string_by_id(strings, cursor.u32()?, heap)?,
+            upstream_url: string_by_id(strings, cursor.u32()?, heap)?,
+            spdx_id: string_by_id(strings, cursor.u32()?, heap)?,
+            license_text: string_by_id(strings, cursor.u32()?, heap)?,
+            source_revision: string_by_id(strings, cursor.u32()?, heap)?,
         });
     }
     cursor.finish()?;
@@ -1101,11 +1236,13 @@ fn write_string_id_vec(out: &mut Vec<u8>, strings: &[String], values: &[String])
 fn read_string_id_vec(
     cursor: &mut Cursor<'_>,
     strings: &StringTable,
+    heap: &mut MetadataHeap,
 ) -> Result<Vec<String>, BundleError> {
     let count = cursor.count(4)?;
-    let mut values = Vec::with_capacity(count as usize);
+    heap.charge_items::<String>(count)?;
+    let mut values = Vec::with_capacity(count);
     for _ in 0..count {
-        values.push(string_by_id(strings, cursor.u32()?)?);
+        values.push(string_by_id(strings, cursor.u32()?, heap)?);
     }
     Ok(values)
 }
@@ -1181,12 +1318,27 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn count(&mut self, record_bytes: usize) -> Result<u32, BundleError> {
-        let count = self.u32()?;
-        if count as usize > (self.bytes.len() - self.cursor) / record_bytes {
+    fn count(&mut self, record_bytes: usize) -> Result<usize, BundleError> {
+        let count = self.u32()? as usize;
+        if count > (self.bytes.len() - self.cursor) / record_bytes {
             return Err(BundleError::Truncated(self.name));
         }
         Ok(count)
+    }
+
+    /// A count of languages, grammar blobs or licenses, at most 4096.
+    fn entry_count(&mut self, record_bytes: usize) -> Result<usize, BundleError> {
+        let count = self.count(record_bytes)?;
+        if count > MAX_ENTRIES {
+            return Err(BundleError::BadMetadata(
+                "catalog exceeds 4096 grammars or languages",
+            ));
+        }
+        Ok(count)
+    }
+
+    fn usize(&mut self) -> Result<usize, BundleError> {
+        usize::try_from(self.u64()?).map_err(|_| BundleError::Truncated(self.name))
     }
 
     fn u32(&mut self) -> Result<u32, BundleError> {
@@ -1579,5 +1731,196 @@ mod tests {
     fn deterministic_output() {
         let bundle = sample_bundle();
         assert_eq!(bundle.to_bytes(), bundle.to_bytes());
+    }
+
+    /// Both readers return `expected` for `bytes`.
+    fn assert_both_readers(bytes: Vec<u8>, expected: &BundleError) {
+        let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+        assert_eq!(Bundle::parse(bytes).as_ref(), Err(expected));
+        assert_eq!(Bundle::parse_static(bytes).as_ref(), Err(expected));
+    }
+
+    /// `sample_bundle` with its grammar blob repeated `count` times.
+    fn sample_bundle_with_blobs(count: usize) -> Bundle {
+        let mut bundle = sample_bundle();
+        let blob = bundle.grammar_blobs[0].clone();
+        bundle.grammar_blobs = vec![blob; count];
+        bundle.grammar_graphs = (0..count as u32)
+            .map(|blob| GrammarGraph {
+                closure: vec![ClosureMember {
+                    blob,
+                    traits: ClosureMemberTraits::default(),
+                }],
+                repository_walk_skeleton: None,
+                top_level_availability: None,
+            })
+            .collect();
+        bundle
+    }
+
+    #[test]
+    fn rejects_overlapping_or_unordered_blob_payloads_before_copying_them() {
+        let bytes = sample_bundle_with_blobs(2).to_bytes();
+        Bundle::parse(&bytes).unwrap().validate().unwrap();
+        let (_, sections) = read_header_and_sections(&bytes).unwrap();
+        let blobs = sections
+            .iter()
+            .find(|entry| entry.id == SECTION_GRAMMAR_BLOBS)
+            .unwrap();
+        // Payload offsets follow five u32 fields in each 48-byte record.
+        let offset_at = |record: usize| blobs.offset as usize + 4 + record * 48 + 20;
+        let read_offset = |record: usize| -> [u8; 8] {
+            bytes[offset_at(record)..offset_at(record) + 8]
+                .try_into()
+                .unwrap()
+        };
+        let first = read_offset(0);
+        let second = read_offset(1);
+        let expected =
+            BundleError::BadMetadata("grammar blob payloads overlap or are out of order");
+        for offsets in [
+            [first, first],
+            [second, first],
+            [0u64.to_le_bytes(), second],
+            [(4 + 2 * 48 - 1u64).to_le_bytes(), second],
+        ] {
+            let mut bytes = bytes.clone();
+            for (record, offset) in offsets.into_iter().enumerate() {
+                bytes[offset_at(record)..offset_at(record) + 8].copy_from_slice(&offset);
+            }
+            assert_both_readers(bytes, &expected);
+        }
+    }
+
+    #[test]
+    fn uncompressed_blobs_must_record_their_length() {
+        let expected =
+            BundleError::BadMetadata("uncompressed grammar length differs from raw length");
+        for delta in [-1i64, 1] {
+            let mut bundle = sample_bundle();
+            let blob = &mut bundle.grammar_blobs[0];
+            blob.raw_len = (blob.bytes.len() as i64 + delta) as u32;
+            assert_eq!(blob.decoded_bytes().as_ref(), Err(&expected));
+            assert_both_readers(bundle.to_bytes(), &expected);
+        }
+    }
+
+    #[test]
+    fn grammar_ir_size_limits_apply_before_inflating() {
+        let expected = BundleError::BadMetadata("decoded grammar size exceeds validation limit");
+        let compressed = |raw_len: usize| {
+            let mut blob = sample_bundle().grammar_blobs.remove(0);
+            blob.codec = CODEC_DEFLATE_ZLIB;
+            blob.bytes = miniz_oxide::deflate::compress_to_vec_zlib(&blob.bytes, 6).into();
+            blob.raw_len = raw_len as u32;
+            blob
+        };
+        let mut bundle = sample_bundle();
+        bundle.grammar_blobs[0] = compressed(MAX_GRAMMAR_IR_BYTES + 1);
+        assert_both_readers(bundle.to_bytes(), &expected);
+
+        // Sixteen blobs at the per-grammar limit reach the total exactly.
+        let count = MAX_TOTAL_IR_BYTES / MAX_GRAMMAR_IR_BYTES;
+        let mut bundle = sample_bundle_with_blobs(count);
+        for blob in &mut bundle.grammar_blobs {
+            *blob = compressed(MAX_GRAMMAR_IR_BYTES);
+        }
+        assert!(Bundle::parse(&bundle.to_bytes()).is_ok());
+        let mut bundle = sample_bundle_with_blobs(count + 1);
+        for blob in &mut bundle.grammar_blobs {
+            *blob = compressed(MAX_GRAMMAR_IR_BYTES);
+        }
+        assert_both_readers(bundle.to_bytes(), &expected);
+    }
+
+    #[test]
+    fn entry_counts_are_capped_before_entries_decode() {
+        let expected = BundleError::BadMetadata("catalog exceeds 4096 grammars or languages");
+        let mut bundle = sample_bundle();
+        bundle.languages = vec![bundle.languages[0].clone(); MAX_ENTRIES];
+        assert!(Bundle::parse(&bundle.to_bytes()).is_ok());
+        bundle.languages.push(bundle.languages[0].clone());
+        assert_both_readers(bundle.to_bytes(), &expected);
+
+        let mut bundle = sample_bundle();
+        bundle.licenses = vec![bundle.licenses[0].clone(); MAX_ENTRIES + 1];
+        assert_both_readers(bundle.to_bytes(), &expected);
+
+        assert!(Bundle::parse(&sample_bundle_with_blobs(MAX_ENTRIES).to_bytes()).is_ok());
+        assert_both_readers(
+            sample_bundle_with_blobs(MAX_ENTRIES + 1).to_bytes(),
+            &expected,
+        );
+    }
+
+    #[test]
+    fn metadata_string_copies_are_charged_to_the_heap_limit() {
+        let expected = BundleError::BadMetadata("decoded metadata exceeds the heap limit");
+        let big = "z".repeat(1024 * 1024);
+        let copies = MAX_METADATA_HEAP / big.len();
+        // Each string is stored once, but decodes once per reference.
+        let mut bundle = sample_bundle();
+        bundle.languages[0].aliases = vec![big.clone(); copies - 1];
+        let bytes = bundle.to_bytes();
+        assert!(bytes.len() < 2 * big.len());
+        assert!(Bundle::parse(&bytes).is_ok());
+        bundle.languages[0].aliases.push(big.clone());
+        assert_both_readers(bundle.to_bytes(), &expected);
+
+        let mut bundle = sample_bundle();
+        bundle.licenses[0].license_text = big;
+        bundle.licenses = vec![bundle.licenses[0].clone(); copies];
+        assert_both_readers(bundle.to_bytes(), &expected);
+    }
+
+    #[test]
+    fn walk_skeletons_have_the_grammar_ir_size_limit() {
+        let mut bundle = sample_bundle();
+        bundle.grammar_graphs[0].repository_walk_skeleton =
+            Some(vec![0; MAX_GRAMMAR_IR_BYTES + 1].into());
+        assert_both_readers(bundle.to_bytes(), &BundleError::BadGrammarGraph(0));
+    }
+
+    #[test]
+    fn validation_charges_grammars_and_skeletons_to_the_total_heap() {
+        let bundle = Bundle::parse(&sample_bundle().to_bytes()).unwrap();
+        let heap = |bytes: &[u8]| {
+            decode_compiled_grammar_within(GrammarId(0), bytes, usize::MAX)
+                .unwrap()
+                .1
+        };
+        let grammar = heap(&bundle.grammar_blobs[0].decoded_bytes().unwrap());
+        let skeleton = heap(
+            bundle.grammar_graphs[0]
+                .repository_walk_skeleton
+                .as_ref()
+                .unwrap(),
+        );
+        assert!(grammar > 0 && skeleton > 0);
+        let total = grammar + skeleton;
+        assert_eq!(bundle.validate_within(usize::MAX), Ok(total));
+        assert_eq!(bundle.validate_within(total), Ok(total));
+        let expected = BundleError::BadMetadata("decoded grammars exceed the total heap limit");
+        for budget in [total - 1, grammar, grammar - 1, 0] {
+            assert_eq!(bundle.validate_within(budget), Err(expected.clone()));
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "bundled-grammars")]
+    fn embedded_bundle_is_well_within_decode_limits() {
+        let bundle = Bundle::parse_static(crate::grammars::embedded_bundle_bytes()).unwrap();
+        let total = bundle.validate_within(MAX_TOTAL_DECODED_HEAP).unwrap();
+        assert!(total < MAX_TOTAL_DECODED_HEAP / 4, "{total}");
+        for blob in &bundle.grammar_blobs {
+            assert!(blob.raw_len as usize <= MAX_GRAMMAR_IR_BYTES / 4);
+            let (_, heap) = decode_compiled_grammar_within(
+                GrammarId(0),
+                &blob.decoded_bytes().unwrap(),
+                MAX_DECODED_GRAMMAR_HEAP / 4,
+            )
+            .unwrap();
+            assert!(heap > 0, "{}", blob.language);
+        }
     }
 }

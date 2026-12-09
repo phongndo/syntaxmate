@@ -34,6 +34,8 @@ struct CatalogInner {
 struct PathIndex {
     basenames: HashMap<String, usize>,
     extensions: HashMap<String, usize>,
+    /// Byte length of the longest key in `extensions`.
+    longest_extension: usize,
 }
 
 impl PathIndex {
@@ -58,6 +60,7 @@ impl PathIndex {
                 );
             }
         }
+        index.longest_extension = index.extensions.keys().map(String::len).max().unwrap_or(0);
         index
     }
 }
@@ -112,8 +115,11 @@ impl Catalog {
     /// IR before returning. Uncompressed metadata borrows the input. Requires
     /// no bundled-asset features. Bundle encoding is versioned but not a stable
     /// interchange format; generate it with the matching `syntaxmate-bundle`.
-    /// Input is limited to 64 MiB, 4,096 languages/grammars, 16 MiB decoded per
-    /// grammar and 256 MiB decoded in total. Invalid assets return [`Error::Bundle`].
+    /// Input is limited to 64 MiB and 4,096 languages, grammars or license
+    /// records. Compiled grammars are limited to 16 MiB each and 256 MiB in
+    /// total once inflated, and to 64 MiB each and 256 MiB in total once
+    /// decoded; decoded metadata to 64 MiB. Each limit is checked before the
+    /// memory it bounds is allocated. Invalid assets return [`Error::Bundle`].
     pub fn from_static(bytes: &'static [u8]) -> Result<Self> {
         Self::parse(bytes, Bundle::parse_static)
     }
@@ -234,8 +240,13 @@ impl Catalog {
         let name = path.as_ref().file_name()?.to_str()?.to_ascii_lowercase();
         let paths = self.0.paths.get_or_init(|| PathIndex::new(&self.0.bundle));
         let index = paths.basenames.get(&name).copied().or_else(|| {
+            // Only suffixes no longer than the longest extension can match, so
+            // a name with many dots costs one scan plus a bounded number of
+            // short lookups.
             name.match_indices('.')
-                .find_map(|(dot, _)| paths.extensions.get(&name[dot + 1..]).copied())
+                .map(|(dot, _)| &name[dot + 1..])
+                .skip_while(|suffix| suffix.len() > paths.longest_extension)
+                .find_map(|suffix| paths.extensions.get(suffix).copied())
         })?;
         Some(&self.0.bundle.languages[index].canonical)
     }

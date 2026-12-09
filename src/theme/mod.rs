@@ -6,7 +6,7 @@
 use crate::ThemeError;
 
 use std::sync::Arc;
-use std::{cmp::Ordering, collections::HashMap};
+use std::{cell::Cell, cmp::Ordering, collections::HashMap};
 
 #[cfg(feature = "bundled-themes")]
 use std::sync::OnceLock;
@@ -197,20 +197,67 @@ pub(crate) trait ThemeScopeStack {
     fn scope_name(&self, index: usize) -> Option<&str>;
 }
 
+/// One table stack read in place through a run cursor, so sequential levels
+/// cost one slice index each and no stack is copied.
 struct TableScopeStack<'a> {
     table: &'a HighlightScopeTable,
-    atoms: &'a [crate::ScopeAtomId],
+    stack: ScopeStackId,
+    len: usize,
+    cursor: Cell<crate::types::ScopePathCursor<'a>>,
+}
+
+impl<'a> TableScopeStack<'a> {
+    fn new(table: &'a HighlightScopeTable, stack: ScopeStackId) -> Self {
+        Self {
+            table,
+            stack,
+            len: table.stack_len(stack).unwrap_or(0),
+            cursor: Cell::default(),
+        }
+    }
 }
 
 impl ThemeScopeStack for TableScopeStack<'_> {
     fn len(&self) -> usize {
-        self.atoms.len()
+        self.len
     }
 
     fn scope_name(&self, index: usize) -> Option<&str> {
-        self.atoms
-            .get(index)
-            .and_then(|atom| self.table.atom(*atom))
+        let mut cursor = self.cursor.get();
+        let atom = self.table.atom_at(self.stack, index, &mut cursor);
+        self.cursor.set(cursor);
+        self.table.atom(atom?)
+    }
+}
+
+/// Per-level resolution states of the last incremental stack a session
+/// resolved.
+#[derive(Debug, Default)]
+pub(crate) struct SharedStyleCursor {
+    /// Theme generation the states belong to; zero is never a generation.
+    theme: u64,
+    last: Option<Arc<crate::types::ScopeStorage>>,
+    /// `levels[i]` is the packed state after the first `i` levels of `last`.
+    levels: Vec<u64>,
+}
+
+/// An incremental stack read through a run cursor, so sequential levels
+/// cost one slice index each.
+struct SharedPathScopeStack<'a> {
+    path: &'a crate::types::SharedScopePath,
+    cursor: Cell<crate::types::SharedScopeCursor<'a>>,
+}
+
+impl ThemeScopeStack for SharedPathScopeStack<'_> {
+    fn len(&self) -> usize {
+        self.path.len()
+    }
+
+    fn scope_name(&self, index: usize) -> Option<&str> {
+        let mut cursor = self.cursor.get();
+        let name = self.path.name_at(index, &mut cursor);
+        self.cursor.set(cursor);
+        name
     }
 }
 
@@ -616,8 +663,7 @@ impl TextMateTheme {
 
     pub(crate) fn resolve_scopes(&self, scopes: crate::Scopes<'_>) -> Style {
         if let Some(crate::types::ScopeStorage::Table(table)) = scopes.storage.owner.as_deref()
-            && ExactSizeIterator::len(&scopes)
-                == table.stack(scopes.storage.stack).unwrap_or_default().len()
+            && Some(ExactSizeIterator::len(&scopes)) == table.stack_len(scopes.storage.stack)
         {
             return self.resolve(table, scopes.storage.stack);
         }
@@ -632,8 +678,44 @@ impl TextMateTheme {
         self.resolve_style(table, stack).style
     }
 
+    #[cfg(test)]
     pub(crate) fn resolve_shared_scope_names(&self, scopes: &[Arc<str>]) -> Style {
         self.resolve_scope_stack(scopes).style
+    }
+
+    /// Resolves an incremental stack, resuming from the per-level states of
+    /// the previous stack `cursor` resolved for their common prefix, so a
+    /// line that nests deeper token by token costs its new levels only.
+    pub(crate) fn resolve_shared_scope_path(
+        &self,
+        scopes: &Arc<crate::types::ScopeStorage>,
+        cursor: &mut SharedStyleCursor,
+    ) -> Style {
+        let path = scopes.shared_path();
+        let shared = match cursor.last.as_deref() {
+            Some(last) if cursor.theme == self.generation => {
+                path.common_prefix_len(last.shared_path())
+            }
+            _ => 0,
+        };
+        if shared == 0 {
+            cursor.levels.clear();
+            cursor.levels.push(pack_style(ResolvedThemeStyle {
+                style: self.default_style,
+                ..ResolvedThemeStyle::default()
+            }));
+        } else {
+            cursor.levels.truncate(shared + 1);
+        }
+        let initial = unpack_style(cursor.levels[shared]);
+        let stack = SharedPathScopeStack {
+            path,
+            cursor: Cell::default(),
+        };
+        let matched = self.resolve_scope_levels(&stack, shared, initial, Some(&mut cursor.levels));
+        cursor.theme = self.generation;
+        cursor.last = Some(Arc::clone(scopes));
+        matched.style
     }
 
     /// Resolves and caches all style and property-match data needed by a
@@ -664,7 +746,7 @@ impl TextMateTheme {
             cursor = ancestor;
         }
         let (mut start, mut resolved) = match base {
-            Some((ancestor, style)) => (table.stack(ancestor).unwrap_or_default().len(), style),
+            Some((ancestor, style)) => (table.stack_len(ancestor).unwrap_or(0), style),
             None => (
                 0,
                 ResolvedThemeStyle {
@@ -679,10 +761,10 @@ impl TextMateTheme {
         // per-level states of the last resolved stack.
         let mut cursor = table.style_cursor();
         for (pending_stack, slot) in pending.into_iter().rev() {
-            let atoms = table.stack(pending_stack).unwrap_or_default();
-            if atoms.len() - start <= DIRECT_RESOLUTION_LEVELS {
+            let scopes = TableScopeStack::new(table, pending_stack);
+            let len = scopes.len;
+            if len - start <= DIRECT_RESOLUTION_LEVELS {
                 // Comparing against the cursor costs more than a few levels.
-                let scopes = TableScopeStack { table, atoms };
                 let matched = self.resolve_scope_levels(&scopes, start, resolved, None);
                 resolved = ResolvedThemeStyle {
                     foreground_matched: matched.foreground_matched,
@@ -691,18 +773,14 @@ impl TextMateTheme {
                     style: matched.style,
                 };
                 table.cache_style(self.generation, pending_stack, slot, pack_style(resolved));
-                start = atoms.len();
+                start = len;
                 continue;
             }
-            let shared = if cursor.theme == self.generation {
-                cursor
-                    .atoms
-                    .iter()
-                    .zip(atoms)
-                    .take_while(|(a, b)| a == b)
-                    .count()
-            } else {
-                0
+            let shared = match cursor.last {
+                Some(last) if cursor.theme == self.generation => {
+                    table.common_prefix_len(last, pending_stack)
+                }
+                _ => 0,
             };
             if shared > start && shared >= cursor.base {
                 resolved = unpack_style(cursor.levels[shared - cursor.base]);
@@ -717,9 +795,7 @@ impl TextMateTheme {
                 cursor.levels.clear();
                 cursor.levels.push(pack_style(resolved));
             }
-            cursor.atoms.truncate(shared);
-            cursor.atoms.extend_from_slice(&atoms[shared..]);
-            let scopes = TableScopeStack { table, atoms };
+            cursor.last = Some(pending_stack);
             let matched =
                 self.resolve_scope_levels(&scopes, start, resolved, Some(&mut cursor.levels));
             resolved = ResolvedThemeStyle {
@@ -729,7 +805,7 @@ impl TextMateTheme {
                 style: matched.style,
             };
             table.cache_style(self.generation, pending_stack, slot, pack_style(resolved));
-            start = atoms.len();
+            start = len;
         }
         resolved
     }
@@ -740,11 +816,7 @@ impl TextMateTheme {
         table: &HighlightScopeTable,
         stack: ScopeStackId,
     ) -> ThemeMatch<'a> {
-        let scopes = TableScopeStack {
-            table,
-            atoms: table.stack(stack).unwrap_or_default(),
-        };
-        self.inspect_scopes(&scopes)
+        self.inspect_scopes(&TableScopeStack::new(table, stack))
     }
 
     #[cfg(any(feature = "diagnostics", test))]

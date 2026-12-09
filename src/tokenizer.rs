@@ -1,6 +1,6 @@
 use std::{ops::Range, sync::Arc};
 
-use crate::types::ScopeStorage;
+use crate::types::{ScopePathCursor, ScopeStorage, SharedScopeCursor};
 
 use crate::engine::checkpoint::CheckpointTable as EngineCheckpointTable;
 
@@ -552,6 +552,8 @@ impl Tokenizer {
             &mut sink,
             &mut interrupt,
         ) else {
+            // The abandoned line's status must not reach the next call.
+            self.take_status();
             return Err(Error::Interrupted);
         };
         state.finish_line(next_state);
@@ -655,6 +657,12 @@ impl Tokenizer {
             lines,
             status: self.take_status(),
         })
+    }
+
+    /// Estimated heap bytes of interned identities, which grow with the
+    /// variety of input this tokenizer has seen and are never trimmed.
+    pub(crate) fn retained_identity_bytes(&self) -> usize {
+        self.inner.retained_identity_bytes()
     }
 
     fn take_status(&mut self) -> HighlightStatus {
@@ -832,6 +840,8 @@ impl TokenScopes {
         Scopes {
             storage: self,
             position: 0,
+            cursor: ScopePathCursor::default(),
+            shared_cursor: SharedScopeCursor::default(),
         }
     }
 }
@@ -852,6 +862,10 @@ impl Eq for TokenScopes {}
 pub struct Scopes<'a> {
     pub(crate) storage: &'a TokenScopes,
     position: usize,
+    // Document table run holding the last level read.
+    cursor: ScopePathCursor<'a>,
+    // Incremental run holding the last level read.
+    shared_cursor: SharedScopeCursor<'a>,
 }
 
 impl<'a> Scopes<'a> {
@@ -863,11 +877,16 @@ impl<'a> Scopes<'a> {
             .as_deref()
             .expect("finished scope storage")
         {
-            ScopeStorage::Table(table) => table
-                .stack(self.storage.stack)
-                .and_then(|atoms| atoms.get(index))
-                .and_then(|atom| table.atom(*atom)),
-            ScopeStorage::Shared(scopes) => scopes.get(index).map(AsRef::as_ref),
+            ScopeStorage::Table(table) => {
+                let mut cursor = self.cursor;
+                table
+                    .atom_at(self.storage.stack, index, &mut cursor)
+                    .and_then(|atom| table.atom(atom))
+            }
+            ScopeStorage::Shared(path) => {
+                let mut cursor = self.shared_cursor;
+                path.name_at(index, &mut cursor)
+            }
         }
     }
 }
@@ -876,7 +895,13 @@ impl<'a> Iterator for Scopes<'a> {
     type Item = &'a str;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let name = self.name(0)?;
+        let storage: &'a TokenScopes = self.storage;
+        let name = match storage.owner.as_deref().expect("finished scope storage") {
+            ScopeStorage::Table(table) => table
+                .atom_at(storage.stack, self.position, &mut self.cursor)
+                .and_then(|atom| table.atom(atom)),
+            ScopeStorage::Shared(path) => path.name_at(self.position, &mut self.shared_cursor),
+        }?;
         self.position += 1;
         Some(name)
     }
@@ -895,8 +920,8 @@ impl ExactSizeIterator for Scopes<'_> {
             .as_deref()
             .expect("finished scope storage")
         {
-            ScopeStorage::Table(table) => table.stack(self.storage.stack).unwrap_or_default().len(),
-            ScopeStorage::Shared(scopes) => scopes.len(),
+            ScopeStorage::Table(table) => table.stack_len(self.storage.stack).unwrap_or(0),
+            ScopeStorage::Shared(path) => path.len(),
         };
         total - self.position
     }

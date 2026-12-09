@@ -21,6 +21,9 @@ pub(crate) struct CachedLine {
     pub(crate) tokens: Arc<[CompactScopedToken]>,
     pub(crate) exit: StateId,
     pub(crate) degraded: bool,
+    /// Fallback steps computing the line charged to the per-call budget;
+    /// a hit charges them again.
+    pub(crate) fallback_call_steps: u64,
 }
 
 #[derive(Debug, Clone)]

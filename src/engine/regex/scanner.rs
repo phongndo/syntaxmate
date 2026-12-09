@@ -27,6 +27,10 @@ pub(crate) enum CompileError {
     TooLarge,
 }
 
+/// A scan stopped because its work passed the caller's limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScanWorkExceeded;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CompileFailure {
     pub(crate) pattern: usize,
@@ -238,6 +242,9 @@ pub(crate) struct ScannerScratch {
     generation: u32,
     /// Whether an `Accept` thread was added to the list being built.
     accepted: bool,
+    /// Threads stepped and epsilon instructions followed since the last
+    /// [`Self::take_work`], so a caller can charge scanning to a step budget.
+    thread_steps: usize,
 }
 
 fn char_class_heap_bytes(class: &CharClass) -> usize {
@@ -358,7 +365,9 @@ impl Scanner {
         self.entries.len()
     }
 
-    /// Search from the first UTF-8 boundary at or after `from`.
+    /// Search from the first UTF-8 boundary at or after `from`, with no
+    /// limit on its work.
+    #[cfg(test)]
     pub(crate) fn find(
         &self,
         line: &str,
@@ -366,6 +375,24 @@ impl Scanner {
         ctx: AnchorContext,
         scratch: &mut ScannerScratch,
     ) -> Option<ScanMatch> {
+        self.find_within(line, from, ctx, scratch, usize::MAX)
+            .expect("an unlimited scan finishes")
+    }
+
+    /// Search from the first UTF-8 boundary at or after `from`, giving up
+    /// once its work (see [`ScannerScratch::take_work`]) passes `limit`.
+    /// Each position costs work in proportion to the threads it steps and
+    /// the epsilon edges it follows, so the check after each position keeps
+    /// the overshoot within one position's work.
+    pub(crate) fn find_within(
+        &self,
+        line: &str,
+        from: usize,
+        ctx: AnchorContext,
+        scratch: &mut ScannerScratch,
+        limit: usize,
+    ) -> Result<Option<ScanMatch>, ScanWorkExceeded> {
+        let work_before = scratch.thread_steps;
         let mut position = from.min(line.len());
         while position < line.len() && !line.is_char_boundary(position) {
             position += 1;
@@ -377,7 +404,10 @@ impl Scanner {
 
         loop {
             if let Some(found) = first_accept(&self.insts, &scratch.current) {
-                return Some(found);
+                return Ok(Some(found));
+            }
+            if scratch.thread_steps.saturating_sub(work_before) > limit {
+                return Err(ScanWorkExceeded);
             }
 
             scratch.next.clear();
@@ -388,6 +418,7 @@ impl Scanner {
                 Some(_) => char_at(line, position).map(|(_, end)| end),
                 None => None,
             };
+            scratch.thread_steps = scratch.thread_steps.saturating_add(scratch.current.len());
             let mut index = 0;
             while index < scratch.current.len() {
                 let thread = scratch.current[index];
@@ -485,7 +516,7 @@ impl Scanner {
             }
 
             let Some(next_position) = next_position else {
-                return first_accept(&self.insts, &scratch.next);
+                return Ok(first_accept(&self.insts, &scratch.next));
             };
             position = next_position;
             // Existing threads have priority over starts injected later. Once
@@ -506,7 +537,10 @@ impl Scanner {
         scratch: &mut ScannerScratch,
         list: List,
     ) {
-        for &entry in self.starts.targets(line.as_bytes().get(position).copied()) {
+        let targets = self.starts.targets(line.as_bytes().get(position).copied());
+        // Each start is work even when its thread is already listed.
+        scratch.thread_steps = scratch.thread_steps.saturating_add(targets.len());
+        for &entry in targets {
             add_thread(
                 self,
                 self.entries[entry as usize],
@@ -683,6 +717,9 @@ fn add_epsilon_threads(
             continue;
         }
         scratch.seen[pc] = scratch.generation;
+        // Following epsilon edges is work too: a position's closure can be
+        // far larger than the threads it leaves.
+        scratch.thread_steps = scratch.thread_steps.saturating_add(1);
         match scanner.insts[pc] {
             Inst::Split {
                 preferred,
@@ -728,6 +765,12 @@ impl ScannerScratch {
             .reserve(states.saturating_sub(self.next.capacity()));
         self.work
             .reserve(states.saturating_sub(self.work.capacity()));
+    }
+
+    /// Threads stepped and epsilon instructions followed by searches since
+    /// the previous call.
+    pub(crate) fn take_work(&mut self) -> usize {
+        std::mem::take(&mut self.thread_steps)
     }
 
     fn begin_generation(&mut self) {
@@ -1090,6 +1133,32 @@ mod tests {
             AnchorContext::line_start(),
             &mut ScannerScratch::default(),
         )
+    }
+
+    #[test]
+    fn a_scan_stops_once_its_work_passes_the_limit() {
+        // The first pattern's threads live to the end of the line, so the
+        // `.` match at 0 is known only after scanning all of it.
+        let nfa = scanner(&["[a-y]+9", "."]);
+        let line = "a".repeat(1000);
+        let ctx = AnchorContext::line_start();
+        let mut scratch = ScannerScratch::default();
+        assert_eq!(
+            nfa.find_within(&line, 0, ctx, &mut scratch, 100),
+            Err(ScanWorkExceeded)
+        );
+        // It stops within one position's work of the limit.
+        let work = scratch.take_work();
+        assert!((101..120).contains(&work), "{work}");
+        assert_eq!(
+            nfa.find_within(&line, 0, ctx, &mut scratch, usize::MAX),
+            Ok(Some(ScanMatch {
+                pattern: 1,
+                start: 0,
+                end: 1,
+            }))
+        );
+        assert!(scratch.take_work() > 2 * line.len());
     }
 
     #[test]

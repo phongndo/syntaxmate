@@ -426,3 +426,49 @@ fn custom_catalogs_only_suggest_their_own_languages() {
         assert_eq!(name.suggestion(), suggestion, "{typo}");
     }
 }
+
+#[test]
+fn unknown_name_display_is_bounded_but_keeps_the_whole_name() {
+    let exact = "a".repeat(64);
+    assert_eq!(crate::UnknownName::from(exact.as_str()).to_string(), exact);
+
+    let long = format!("{}tail", "é".repeat(64));
+    let name = crate::UnknownName::new(&long, ["rust"]);
+    let shown = format!("{}…{}tail", "é".repeat(32), "é".repeat(28));
+    assert_eq!(name.to_string(), shown);
+    assert_eq!(name.name(), long);
+    assert_eq!(&*name, long.as_str());
+    assert_eq!(name, long);
+    assert_eq!(
+        Error::UnknownLanguage(name).to_string(),
+        format!("unknown TextMate language `{shown}`")
+    );
+}
+
+#[test]
+fn unknown_name_display_escapes_control_and_bidi_characters() {
+    let name = crate::UnknownName::from("a\u{1b}[31m\n\u{202e}b");
+    assert_eq!(name.to_string(), "a\\u{1b}[31m\\u{a}\\u{202e}b");
+    assert_eq!(name.name(), "a\u{1b}[31m\n\u{202e}b");
+
+    let path = format!("{}/main.unknownext", "dir/".repeat(100));
+    let shown = crate::UnknownName::from(path.as_str()).to_string();
+    assert!(shown.ends_with("/main.unknownext"), "{shown}");
+    assert_eq!(shown.chars().count(), 65, "{shown}");
+}
+
+#[test]
+fn suggestions_are_limited_to_names_of_at_most_256_characters() {
+    let known = "y".repeat(256);
+    let typo = format!("{}z", "y".repeat(255));
+    assert_eq!(
+        crate::UnknownName::new(&typo, [known.as_str()]).suggestion(),
+        Some(known.as_str())
+    );
+    let longer = format!("{}z", "y".repeat(256));
+    let known = format!("{known}y");
+    assert_eq!(
+        crate::UnknownName::new(&longer, [known.as_str()]).suggestion(),
+        None
+    );
+}

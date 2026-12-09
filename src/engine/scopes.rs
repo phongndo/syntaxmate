@@ -1,8 +1,8 @@
 use std::{collections::HashMap, sync::Arc};
 
-use super::hashing::{self, FastMap, StrMap};
+use super::hashing::{self, FastMap, StrMap, arc_heap_bytes, map_heap_bytes, vec_heap_bytes};
 
-use crate::SyntaxClass;
+use crate::{SyntaxClass, types::SCOPE_PATH_CHUNK_LEN};
 
 use super::state::{ScopeId, ScopeStackId};
 
@@ -14,6 +14,8 @@ pub struct ScopeInterner {
     names: Vec<Arc<str>>,
     ids: StrMap<Arc<str>, ScopeId>,
     classes: Vec<Option<SyntaxClass>>,
+    /// Heap bytes of the shared name allocations.
+    name_bytes: usize,
 }
 
 impl ScopeInterner {
@@ -23,6 +25,7 @@ impl ScopeInterner {
         }
         let id = ScopeId(self.names.len() as u32);
         let name: Arc<str> = Arc::from(name);
+        self.name_bytes += arc_heap_bytes(name.len());
         self.names.push(Arc::clone(&name));
         self.ids.insert(name, id);
         self.classes
@@ -49,6 +52,14 @@ impl ScopeInterner {
     pub fn is_empty(&self) -> bool {
         self.names.is_empty()
     }
+
+    /// Estimated heap bytes held by the interned names and their index.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        vec_heap_bytes(&self.names)
+            + map_heap_bytes(&self.ids)
+            + vec_heap_bytes(&self.classes)
+            + self.name_bytes
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -60,6 +71,8 @@ pub struct ScopeTemplateInterner {
     ids: HashMap<Arc<[ScopeId]>, ScopeTemplateId>,
     scope_text_ids: StrMap<String, ScopeTemplateId>,
     prefix_text_ids: StrMap<String, ScopeTemplateId>,
+    /// Heap bytes of template allocations and text keys.
+    owned_bytes: usize,
 }
 
 impl ScopeTemplateInterner {
@@ -80,6 +93,7 @@ impl ScopeTemplateInterner {
             .map(|atom| scopes.intern(atom))
             .collect::<Vec<_>>();
         let id = self.intern_atoms(atoms);
+        self.owned_bytes += text.len();
         self.scope_text_ids.insert(text.to_owned(), id);
         id
     }
@@ -98,6 +112,7 @@ impl ScopeTemplateInterner {
             .map(|atom| scopes.intern(atom))
             .collect::<Vec<_>>();
         let id = self.intern_atoms(atoms);
+        self.owned_bytes += text.len();
         self.prefix_text_ids.insert(text.to_owned(), id);
         id
     }
@@ -114,12 +129,22 @@ impl ScopeTemplateInterner {
         self.templates.is_empty()
     }
 
+    /// Estimated heap bytes held by templates and their text indexes.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        vec_heap_bytes(&self.templates)
+            + map_heap_bytes(&self.ids)
+            + map_heap_bytes(&self.scope_text_ids)
+            + map_heap_bytes(&self.prefix_text_ids)
+            + self.owned_bytes
+    }
+
     fn intern_atoms(&mut self, atoms: Vec<ScopeId>) -> ScopeTemplateId {
         if let Some(id) = self.ids.get(atoms.as_slice()) {
             return *id;
         }
         let id = ScopeTemplateId(self.templates.len() as u32);
         let atoms = Arc::<[ScopeId]>::from(atoms);
+        self.owned_bytes += arc_heap_bytes(std::mem::size_of_val(atoms.as_ref()));
         self.templates.push(Arc::clone(&atoms));
         self.ids.insert(atoms, id);
         id
@@ -132,6 +157,8 @@ pub struct ScopeStackNode {
     pub scope: Option<ScopeId>,
     pub class: Option<SyntaxClass>,
     pub hash: u64,
+    /// Depth modulo `SCOPE_PATH_CHUNK_LEN`; zero marks a chunk boundary.
+    pub chunk_level: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -150,6 +177,7 @@ impl Default for ScopeStackInterner {
                 scope: None,
                 class: None,
                 hash: 0xcbf2_9ce4_8422_2325,
+                chunk_level: 0,
             }],
             edges: hashing::fast_map(),
             template_edges: hashing::fast_map(),
@@ -192,6 +220,7 @@ impl ScopeStackInterner {
             scope: Some(scope),
             class,
             hash,
+            chunk_level: ((usize::from(parent_node.chunk_level) + 1) % SCOPE_PATH_CHUNK_LEN) as u8,
         });
         self.edges.insert((parent, scope), id);
         id
@@ -281,12 +310,47 @@ impl ScopeStackInterner {
         ids.reverse();
     }
 
+    /// Pushes the scopes of `id` and its ancestors, innermost first, up to the
+    /// nearest ancestor whose depth is a multiple of `SCOPE_PATH_CHUNK_LEN`,
+    /// and returns that ancestor. `id` itself is included when `include_start`
+    /// is set, even when it lies on a boundary.
+    pub(crate) fn run_ids_into(
+        &self,
+        mut id: ScopeStackId,
+        include_start: bool,
+        ids: &mut Vec<ScopeId>,
+    ) -> ScopeStackId {
+        let mut include = include_start;
+        while id != self.empty() {
+            let Some(node) = self.nodes.get(id.0 as usize) else {
+                break;
+            };
+            if node.chunk_level == 0 && !include {
+                break;
+            }
+            include = false;
+            if let Some(scope) = node.scope {
+                ids.push(scope);
+            }
+            id = node.parent;
+        }
+        id
+    }
+
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.nodes.len() == 1
+    }
+
+    /// Estimated heap bytes held by stack nodes and transition indexes.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        vec_heap_bytes(&self.nodes)
+            + map_heap_bytes(&self.edges)
+            + map_heap_bytes(&self.template_edges)
+            + map_heap_bytes(&self.template_once_edges)
     }
 }
 

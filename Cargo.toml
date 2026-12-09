@@ -1,6 +1,6 @@
 [package]
 name = "syntaxmate"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -82,6 +82,19 @@ path = "tests/tokenize_eol_parity.rs"
 name = "backreference_bounds"
 path = "tests/backreference_bounds.rs"
 
+[[test]]
+name = "limits_memory"
+path = "tests/limits_memory.rs"
+required-features = ["bundled-grammars", "bundled-themes", "html"]
+
+[[test]]
+name = "limits_regex"
+path = "tests/limits_regex.rs"
+
+[[test]]
+name = "limits_tokenizer"
+path = "tests/limits_tokenizer.rs"
+
 [profile.release]
 codegen-units = 1
 lto = "thin"
@@ -147,6 +160,10 @@ required-features = ["bundled-grammars", "bundled-themes", "ansi"]
 name = "custom_bundle"
 path = "tests/custom_bundle.rs"
 
+[[test]]
+name = "limits_bundle"
+path = "tests/limits_bundle.rs"
+
 [[example]]
 name = "bundle-measure"
 path = "tools/profiling/bundle-measure.rs"
@@ -161,3 +178,8 @@ required-features = ["bundled-grammars"]
 name = "invariants"
 path = "tests/invariants.rs"
 required-features = ["bundled-grammars", "bundled-themes", "html", "ansi"]
+
+[[test]]
+name = "limits_misc"
+path = "tests/limits_misc.rs"
+required-features = ["bundled-grammars", "bundled-themes", "ansi"]
