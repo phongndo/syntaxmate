@@ -35,7 +35,11 @@ a successful return alone does not establish completeness.
 Themes resolve ordered scope stacks to foreground/background colors and font
 modifiers. Tokenized output can be styled without rerunning the tokenizer.
 Caller-supplied themes work without the `bundled-themes` feature; see the
-[custom-theme example](../examples/custom_theme.rs).
+[custom-theme example](../examples/custom_theme.rs). Theme JSON loads and
+resolves as vscode-textmate reads it: each scope takes every property from its
+single most specific matching rule, rules without settings are skipped, and
+unusable colors and font style words are ignored. `Theme::validate_json` reports
+what loading tolerates.
 
 VS Code can overlay semantic tokens, bracket-pair colors, inlay hints, and other
 editor decorations. Disable those when comparing TextMate output. Compare exact

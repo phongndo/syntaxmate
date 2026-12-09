@@ -1,5 +1,53 @@
 # Changelog
 
+## Unreleased
+
+Theme loading and resolution now follow vscode-textmate 9.3.2 (`theme.ts`).
+Of the 65 themes Shiki bundles, 56 loaded before, and 279 of 23,683 sampled
+scope stacks resolved differently from vscode-textmate. Now all 65 load, and
+10 of 29,556 stacks differ, all in the two themes without `editor.foreground`
+(aurora-x and synthwave-84): vscode-textmate falls back to black there, while
+syntaxmate leaves the foreground unset as before. The bundled GitHub themes
+resolve as before.
+
+- Style each scope from its single most specific matching rule, as
+  vscode-textmate's theme trie does. Properties that rule leaves unset come
+  from the enclosing scope, not from less specific rules for the same scope.
+  For example, given `markup.heading entity` (red) and `entity.name` (bold),
+  `entity.name.x` inside a heading is now bold in the default color. It was
+  previously red and bold.
+- Follow vscode-textmate's selector edge cases:
+  - Equally specific rules prefer the lower-sorting parent scopes.
+  - `>` counts toward the parent count.
+  - Selectors split on single spaces only.
+  - A `scope` array entry containing a comma is one selector.
+  - `""` and `","` set the theme defaults.
+  - `"scope": []` adds no rule.
+- Behavior change: `Theme::from_json` loads themes leniently, as
+  vscode-textmate does. It now fails only for malformed JSON or a top level
+  that is not an object.
+  - Rules without settings are skipped.
+  - Invalid colors (`"inherit"`, `"red"`) are ignored, including an invalid
+    or translucent `editor.background` and an invalid `editor.foreground`.
+  - Unknown `fontStyle` words are ignored. Words are case-sensitive, so
+    `"Bold"` clears inherited styles as `"normal"` does.
+  - Unusual selectors (a leading `.`, `@`, `|`) are kept.
+  - Duplicate keys keep the last value.
+  - A tmTheme-style top-level `settings` array is read when `tokenColors` is
+    absent.
+- Add `Theme::validate_json`, an opt-in strict check that reports the first
+  thing `from_json` skipped or ignored, as `validate_regexes()` does for
+  grammars.
+- Reject colors with signed hex pairs such as `#+f+f+f`, which were read as
+  `#0f0f0f`.
+- Rank `html_stylesheet` rules as vscode-textmate does, and declare `inherit`
+  for a property the winning rule leaves unset. Class-mode output now matches
+  inline output except for skipped selectors.
+- Resolving an uncached scope stack is about twice as fast on large themes
+  (everforest-dark: 424 ns to 189 ns over 61,762 fixture stacks). Loading
+  builds the selector trie up front, so it takes about 1.2–1.6× as long
+  (everforest-dark: 0.20 ms to 0.31 ms).
+
 ## 0.3.1 - 2026-12-09
 
 Security release: see advisory GHSA-wvgj-p5hr-6ccr. Untrusted input could make

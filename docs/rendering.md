@@ -82,10 +82,12 @@ apply font modifiers to text, so nested scopes can clear underline and
 strikethrough without an ancestor continuing to decorate them.
 
 Parent selectors become CSS descendants, and comma lists become equivalent
-separate rules. Unsupported selectors are skipped as documented in the API.
-Zero-specificity `:where()` rules follow TextMate rank order; CSS inheritance
-then applies scope levels from outer to inner. This is an approximation for
-custom themes, especially unsupported selectors or interfering page styles.
+separate rules. Zero-specificity `:where()` rules follow vscode-textmate's rank
+order, and a property the winning rule leaves unset is declared `inherit`, so
+each scope level takes its style from one rule as inline output does. CSS
+inheritance then applies scope levels from outer to inner. Selectors CSS cannot
+express are skipped as documented in the API; themes that use them, and pages
+whose styles interfere, can differ from inline output.
 Class output requires CSS custom properties and `:where()` support, and is
 larger than the default inline output because it retains the scope structure.
 Use inline output when exact resolution or compact HTML matters more than
@@ -145,7 +147,7 @@ Switch themes with CSS alone, here following the system color scheme:
 With the wrapper, runs omit values equal to a theme's defaults and inherit
 them from `<pre>`, which also resets each theme's font properties. Without the
 wrapper, every run carries every value. Unlike class mode, no stylesheet
-approximates the theme selectors, so custom themes render exactly. The output
+emulates the theme selectors, so every custom theme renders exactly. The output
 grows with each extra theme and does not support `class_prefix`.
 
 ## ANSI
