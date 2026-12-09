@@ -71,7 +71,20 @@ fn color(value: &str) -> RgbColor {
     }
 }
 
-fn apply(computed: &mut Computed, name: &str, value: &str, prefix: &str) {
+fn apply(computed: &mut Computed, parent: &Computed, name: &str, value: &str, prefix: &str) {
+    if value == "inherit" {
+        match name {
+            "color" => computed.style.foreground = parent.style.foreground,
+            "background-color" => computed.style.background = parent.style.background,
+            _ if name == format!("--{prefix}-weight") => computed.weight = parent.weight,
+            _ if name == format!("--{prefix}-style") => computed.italic = parent.italic,
+            _ if name == format!("--{prefix}-decoration") => {
+                computed.decoration = parent.decoration;
+            }
+            _ => panic!("unexpected declaration: {name}"),
+        }
+        return;
+    }
     match name {
         "color" => computed.style.foreground = Some(color(value)),
         // Transparent child backgrounds show the nearest painted ancestor.
@@ -133,12 +146,13 @@ fn css_characters(mut html: &str, css: &str, prefix: &str) -> Vec<(char, Style)>
                     .split_once("class=\"")
                     .map(|(_, rest)| rest.split('"').next().unwrap())
                     .unwrap_or("");
-                let mut node = computed.last().unwrap().clone();
+                let parent = computed.last().unwrap();
+                let mut node = parent.clone();
                 // All scope/root selectors have zero specificity: later wins.
                 for rule in &rules {
                     if rule_matches(rule, &classes, class) {
                         for (name, value) in &rule.declarations {
-                            apply(&mut node, name, value, prefix);
+                            apply(&mut node, parent, name, value, prefix);
                         }
                     }
                 }
@@ -327,8 +341,20 @@ fn css_cascade_preserves_rank_inheritance_and_decoration_resets() {
         &theme,
         &["source.rust", "meta.function", "keyword.control.rust"],
     );
+    // As in vscode-textmate, the most specific matching rule decides every
+    // property: `keyword.control` sets no background, so the background comes
+    // from the enclosing scope, not from the parent-scoped `keyword` rules.
     assert_eq!(style.foreground, Some(color("#333333")));
+    assert_eq!(style.background, Some(color("#222222")));
+    let style = assert_scope_style(
+        &theme,
+        &["source.rust", "meta.function", "keyword.other.rust"],
+    );
+    assert_eq!(style.foreground, Some(color("#444444")));
     assert_eq!(style.background, Some(color("#777777")));
+    let style = assert_scope_style(&theme, &["source.rust", "keyword.other.rust"]);
+    assert_eq!(style.foreground, Some(color("#111111")));
+    assert_eq!(style.background, Some(color("#555555")));
     for reset in ["reset", "punctuation.definition"] {
         let style = assert_scope_style(
             &theme,
@@ -400,6 +426,25 @@ fn css_skips_unsupported_selectors_without_dropping_supported_list_members() {
     assert!(css.contains("[class|=\"sm--s-keyword\"]"));
     assert!(!css.contains("comment"));
     assert!(!css.contains("string"));
+    // Lenient loading keeps unusual selectors as literal scope names, which
+    // the stylesheet escapes like any other scope.
     let malformed = r##"{"tokenColors":[{"scope":"x\"}</style><script>","settings":{"foreground":"#112233"}}]}"##;
-    assert!(Theme::from_json(malformed).is_err());
+    assert!(Theme::validate_json(malformed).is_err());
+    let css = html_stylesheet(&Theme::from_json(malformed).unwrap(), "");
+    assert!(css.contains("[class|=\"sm--s-x_22_7d_3c_2fstyle_3e_3cscript_3e\"]"));
+    assert!(!css.contains('<'));
+    assert_eq!(css.lines().count(), 3);
+}
+
+#[test]
+fn css_for_deep_scopes_stays_linear_in_the_theme_size() {
+    // Only nodes that emit a rule get a dotted path, so a single deep
+    // selector does not build a path for every intermediate trie node.
+    let scope = vec!["a"; 20_000].join(".");
+    let json = format!(
+        r##"{{"tokenColors":[{{"scope":"{scope} {scope}.b","settings":{{"foreground":"#112233"}}}}]}}"##
+    );
+    let css = html_stylesheet(&Theme::from_json(&json).unwrap(), "");
+    assert_eq!(css.lines().count(), 3);
+    assert!(css.len() < 3 * json.len(), "{} bytes", css.len());
 }

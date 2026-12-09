@@ -11,8 +11,10 @@ use crate::HighlightStatus;
 use crate::HighlightedText;
 #[cfg(feature = "html")]
 use crate::Theme;
-#[cfg(feature = "ansi")]
+#[cfg(any(feature = "ansi", feature = "html"))]
 use crate::theme::RgbColor;
+#[cfg(feature = "html")]
+use crate::theme::RuleValue;
 #[cfg(any(feature = "ansi", feature = "html"))]
 use crate::{Error, HighlightedDocument, Result, Style, theme::FontModifiers};
 
@@ -398,13 +400,15 @@ fn write_scope_text(text: &str, output: &mut dyn Write) -> fmt::Result {
 /// CSS `|=` attribute selectors preserve ordered, dotted scope-prefix matching.
 /// Do not add other classes to the generated scope spans.
 ///
-/// Parent selectors become descendants; comma lists become separate equivalent
-/// rules. Exclusions (`-` or `-scope`), child combinators (`>`), wildcards, and priority
-/// prefixes (`L:`/`R:`) are skipped. Other syntax rejected by [`Theme::from_json`]
-/// cannot reach this renderer. Rules use zero-specificity `:where()` selectors
-/// ordered by TextMate target depth, nearest-first parent lengths/count, then
-/// source order. This approximates TextMate through CSS inheritance and cascade;
-/// unsupported selectors and surrounding page CSS can differ from inline output.
+/// The theme's selectors become one CSS rule per target scope and parent
+/// scope list, with parent scopes as descendants. Rules whose scopes include a
+/// child combinator (`>`), start with `-`, `L:` or `R:`, or contain `*` are
+/// skipped. The rest use zero-specificity `:where()` selectors in the order
+/// vscode-textmate ranks them, so the most specific matching rule wins. As in
+/// vscode-textmate, the winning rule decides every property: one it leaves
+/// unset is declared `inherit` when a lower-ranked rule could otherwise supply
+/// it. This follows inline output except for skipped rules and surrounding
+/// page CSS.
 /// Font decorations use inherited custom properties applied only to text spans,
 /// allowing inner scopes to clear them. Requires CSS custom properties and `:where()`.
 #[cfg(feature = "html")]
@@ -412,36 +416,49 @@ pub fn html_stylesheet(theme: &Theme, class_prefix: &str) -> String {
     let prefix = encode_class_prefix(class_prefix);
     let mut output = String::new();
     write!(output, ":where(.{prefix}-root){{").unwrap();
-    write_scope_declarations(theme.default_style(), true, &prefix, &mut output).unwrap();
+    let defaults = theme.default_style();
+    let value = |color: Option<RgbColor>| color.map_or(RuleValue::Unset, RuleValue::Set);
+    write_scope_declarations(
+        value(defaults.foreground),
+        value(defaults.background),
+        RuleValue::Set(defaults.modifiers),
+        &prefix,
+        &mut output,
+    )
+    .unwrap();
     output.push_str("}\n");
     writeln!(output, ":where(.{prefix}-root) span:not([class]){{font-weight:var(--{prefix}-weight);font-style:var(--{prefix}-style);text-decoration:var(--{prefix}-decoration);}}").unwrap();
-    for (selector, style, modifiers_set) in theme.rendering_rules() {
-        let Some(scopes) = css_scope_selector(selector) else {
+    for rule in theme.rendering_rules() {
+        if !css_scope_selector(&rule.scopes) {
             continue;
-        };
+        }
         write!(output, ":where(.{prefix}-root").unwrap();
-        for scope in scopes {
+        for scope in &rule.scopes {
             write!(output, " [class|=\"{prefix}-s-{}\"]", encode_scope(scope)).unwrap();
         }
         output.push_str("){");
-        write_scope_declarations(style, modifiers_set, &prefix, &mut output).unwrap();
+        write_scope_declarations(
+            rule.foreground,
+            rule.background,
+            rule.modifiers,
+            &prefix,
+            &mut output,
+        )
+        .unwrap();
         output.push_str("}\n");
     }
     output
 }
 
 #[cfg(feature = "html")]
-fn css_scope_selector(selector: &str) -> Option<Vec<&str>> {
-    let scopes = selector.split_whitespace().collect::<Vec<_>>();
-    (!scopes.is_empty()
-        && scopes.iter().all(|scope| {
-            *scope != ">"
-                && !scope.starts_with('-')
-                && !scope.contains('*')
-                && !scope.starts_with("L:")
-                && !scope.starts_with("R:")
-        }))
-    .then_some(scopes)
+fn css_scope_selector(scopes: &[String]) -> bool {
+    scopes.iter().all(|scope| {
+        scope != ">"
+            && !scope.starts_with('-')
+            && !scope.contains('*')
+            && !scope.starts_with("L:")
+            && !scope.starts_with("R:")
+    })
 }
 
 #[cfg(feature = "html")]
@@ -459,37 +476,44 @@ fn encode_scope(scope: &str) -> String {
 
 #[cfg(feature = "html")]
 fn write_scope_declarations(
-    style: Style,
-    modifiers_set: bool,
+    foreground: RuleValue<RgbColor>,
+    background: RuleValue<RgbColor>,
+    modifiers: RuleValue<FontModifiers>,
     prefix: &str,
     output: &mut dyn Write,
 ) -> fmt::Result {
-    for (property, color) in [
-        ("color", style.foreground),
-        ("background-color", style.background),
-    ] {
-        if let Some(color) = color {
-            write!(
+    for (property, color) in [("color", foreground), ("background-color", background)] {
+        match color {
+            RuleValue::Set(color) => write!(
                 output,
                 "{property}:#{:02x}{:02x}{:02x};",
                 color.red, color.green, color.blue
-            )?;
+            )?,
+            RuleValue::Inherit => write!(output, "{property}:inherit;")?,
+            RuleValue::Unset => {}
         }
     }
-    if modifiers_set {
-        let bits = modifier_bits(style.modifiers);
-        write!(
+    match modifiers {
+        RuleValue::Set(modifiers) => {
+            let bits = modifier_bits(modifiers);
+            write!(
+                output,
+                "--{prefix}-weight:{};--{prefix}-style:{};--{prefix}-decoration:{};",
+                if bits & 1 != 0 { "bold" } else { "normal" },
+                if bits & 2 != 0 { "italic" } else { "normal" },
+                match bits & 12 {
+                    4 => "underline",
+                    8 => "line-through",
+                    12 => "underline line-through",
+                    _ => "none",
+                }
+            )?;
+        }
+        RuleValue::Inherit => write!(
             output,
-            "--{prefix}-weight:{};--{prefix}-style:{};--{prefix}-decoration:{};",
-            if bits & 1 != 0 { "bold" } else { "normal" },
-            if bits & 2 != 0 { "italic" } else { "normal" },
-            match bits & 12 {
-                4 => "underline",
-                8 => "line-through",
-                12 => "underline line-through",
-                _ => "none",
-            }
-        )?;
+            "--{prefix}-weight:inherit;--{prefix}-style:inherit;--{prefix}-decoration:inherit;"
+        )?,
+        RuleValue::Unset => {}
     }
     Ok(())
 }

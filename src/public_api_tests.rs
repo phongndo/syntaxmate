@@ -689,13 +689,17 @@ fn theme_facade_exposes_defaults_colors_and_validates_rules() {
             blue: 239
         })
     );
-    for json in [
-        "{",
-        "null",
-        r##"{"colors":{"editor.foreground":"#fff;}</style><script>"}}"##,
-    ] {
+    for json in ["{", "null"] {
         assert!(matches!(Theme::from_json(json), Err(Error::Theme(_))));
+        assert!(matches!(Theme::validate_json(json), Err(Error::Theme(_))));
     }
+    // An unusable color is ignored when loading and reported by validation.
+    let json = r##"{"colors":{"editor.foreground":"#fff;}</style><script>"}}"##;
+    assert_eq!(
+        Theme::from_json(json).unwrap().default_style().foreground,
+        None
+    );
+    assert!(matches!(Theme::validate_json(json), Err(Error::Theme(_))));
     for rule in [
         ThemeRule::default(),
         ThemeRule {

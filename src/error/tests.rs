@@ -183,8 +183,11 @@ fn invalid_theme_colors_preserve_untrusted_values() {
         "\"><script>alert(1)</script>",
         "#fff0",
     ] {
+        // Loading ignores the color; validation reports it.
         let json = serde_json::json!({"colors": {"editor.background": value}}).to_string();
-        let error = Theme::from_json(&json).unwrap_err();
+        let theme = Theme::from_json(&json).unwrap();
+        assert_eq!(theme.default_style().background, None);
+        let error = Theme::validate_json(&json).unwrap_err();
         let Error::Theme(error) = error else { panic!() };
         assert_eq!(
             error.kind(),
@@ -192,8 +195,15 @@ fn invalid_theme_colors_preserve_untrusted_values() {
         );
         assert!(error.source().is_none());
     }
-    let error =
-        Theme::from_json(r#"{"tokenColors":[{"settings":{"fontStyle":"blink"}}]}"#).unwrap_err();
+    let json = r#"{"tokenColors":[{"settings":{"fontStyle":"blink"}}]}"#;
+    assert!(
+        Theme::from_json(json)
+            .unwrap()
+            .default_style()
+            .modifiers
+            .is_empty()
+    );
+    let error = Theme::validate_json(json).unwrap_err();
     let Error::Theme(error) = error else { panic!() };
     assert_eq!(error.kind(), &ThemeErrorKind::InvalidRule);
 }
