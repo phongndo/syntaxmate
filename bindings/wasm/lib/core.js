@@ -90,6 +90,18 @@ export function toBytes(bytes) {
   throw new TypeError('syntaxmate: expected a Uint8Array, ArrayBuffer, or ArrayBufferView')
 }
 
+// Keeps a byte-order mark, as the Python and C bindings do for the same bytes.
+const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+const INVALID_INPUT = KINDS.indexOf('InvalidInput')
+
+function utf8(bytes, what) {
+  try {
+    return decoder.decode(toBytes(bytes))
+  } catch {
+    throw new SyntaxmateError(`${what} is not valid UTF-8`, INVALID_INPUT)
+  }
+}
+
 // wasm-bindgen does not type-check string arguments: a number or object
 // reaches Rust as a bogus pointer and traps with "memory access out of bounds".
 function string(value, name) {
@@ -137,10 +149,13 @@ export class Theme extends Handle {
     return new Theme(raw.RawTheme.bundled(string(name, 'name')))
   }
 
-  /** Parses a TextMate/VS Code JSON theme from a string or parsed object. */
+  /** Parses a TextMate/VS Code JSON theme from a string, UTF-8 bytes, or parsed object. */
   static fromJson(json) {
     assertReady()
-    const text = typeof json === 'string' ? json : JSON.stringify(json)
+    let text
+    if (typeof json === 'string') text = json
+    else if (json instanceof ArrayBuffer || ArrayBuffer.isView(json)) text = utf8(json, 'theme JSON')
+    else text = JSON.stringify(json)
     return new Theme(raw.RawTheme.fromJson(string(text, 'json')))
   }
 
@@ -249,6 +264,23 @@ function lang(options) {
   return string(required(options, 'lang'), 'options.lang')
 }
 
+// wasm-bindgen passes booleans to WebAssembly as numbers without checking
+// them, so `'yes'` and `{}` would read as false and `2` as true. `null` and
+// `undefined` select the default, as for optional strings.
+function flag(options, name, fallback) {
+  const value = options[name]
+  if (value === undefined || value === null) return fallback
+  if (typeof value !== 'boolean') {
+    throw new TypeError(`syntaxmate: options.${name} must be a boolean, got ${typeof value}`)
+  }
+  return value
+}
+
+// Unpacks the raw `[text, complete]` pair that html() and ansi() return.
+function result([text, complete], withStatus) {
+  return withStatus ? { text, complete } : text
+}
+
 /** A highlighter over one grammar catalog. */
 export class Highlighter extends Handle {
   #themes = new Map()
@@ -292,31 +324,41 @@ export class Highlighter extends Handle {
     return this._raw.detect(optionalString(path, 'path'), string(source, 'source')) ?? null
   }
 
-  /** Highlights `code` to escaped HTML. */
+  /**
+   * Highlights `code` to escaped HTML. With `withStatus: true`, returns
+   * `{ text, complete }` instead of the string.
+   */
   html(code, options) {
     const theme = this.#theme(options)
-    return this._raw.html(
+    const withStatus = flag(options, 'withStatus', false)
+    const output = this._raw.html(
       lang(options),
       string(code, 'code'),
       theme,
-      options.includeWrapper ?? true,
+      flag(options, 'includeWrapper', true),
       options.class === undefined ? 'syntaxmate' : optionalString(options.class, 'options.class'),
-      options.includeScopes ?? false,
+      flag(options, 'includeScopes', false),
       optionalString(options.classPrefix, 'options.classPrefix'),
     )
+    return result(output, withStatus)
   }
 
-  /** Highlights `code` to 24-bit ANSI text for terminals. */
+  /**
+   * Highlights `code` to 24-bit ANSI text for terminals. With
+   * `withStatus: true`, returns `{ text, complete }` instead of the string.
+   */
   ansi(code, options) {
     const theme = this.#theme(options)
-    return this._raw.ansi(
+    const withStatus = flag(options, 'withStatus', false)
+    const output = this._raw.ansi(
       lang(options),
       string(code, 'code'),
       theme,
-      options.colors ?? true,
-      options.sanitizeControlCharacters ?? true,
-      options.includeDefaultBackground ?? false,
+      flag(options, 'colors', true),
+      flag(options, 'sanitizeControlCharacters', true),
+      flag(options, 'includeDefaultBackground', false),
     )
+    return result(output, withStatus)
   }
 
   /** Highlights `code` into a {@link TokenBuffer}. */
@@ -324,7 +366,7 @@ export class Highlighter extends Handle {
     const theme = this.#theme(options)
     const names = []
     const packed = this._raw.tokens(
-      lang(options), string(code, 'code'), theme, options.includeScopes ?? false, names,
+      lang(options), string(code, 'code'), theme, flag(options, 'includeScopes', false), names,
     )
     return new TokenBuffer(packed, names)
   }
@@ -333,7 +375,7 @@ export class Highlighter extends Handle {
   session(options) {
     const theme = this.#theme(options)
     return new Session(
-      this._raw.session(lang(options), theme, options.includeScopes ?? false),
+      this._raw.session(lang(options), theme, flag(options, 'includeScopes', false)),
     )
   }
 

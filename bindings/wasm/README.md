@@ -91,15 +91,18 @@ bundle of `rust,typescript,javascript,json`.
 The TypeScript declarations in [lib/core.d.ts](https://github.com/phongndo/syntaxmate/blob/main/bindings/wasm/lib/core.d.ts) are the reference.
 
 - `Highlighter.fromBundle(bytes)`: decodes a grammar bundle.
-  - `html(code, { lang, theme, includeWrapper, class, includeScopes, classPrefix })`
-  - `ansi(code, { lang, theme, colors, sanitizeControlCharacters, includeDefaultBackground })`
+  - `html(code, { lang, theme, includeWrapper, class, includeScopes, classPrefix, withStatus })`
+  - `ansi(code, { lang, theme, colors, sanitizeControlCharacters, includeDefaultBackground, withStatus })`
   - `tokens(code, { lang, theme, includeScopes })` returns a `TokenBuffer`.
   - `session({ lang, theme, includeScopes })` returns a `Session`.
   - `languages()`, `themes()`, `canonicalLanguage(idOrAlias)`, and
     `detect({ path, source })`.
-- `Theme.bundled(name)` and `Theme.fromJson(jsonStringOrObject)`, with `name`,
-  `defaultStyle`, and `stylesheet(classPrefix)`. `theme` options accept a
-  `Theme` or a bundled theme name; names are resolved once per highlighter.
+- `Theme.bundled(name)` and `Theme.fromJson(json)`, with `name`,
+  `defaultStyle`, and `stylesheet(classPrefix)`. `json` is a string, a parsed
+  object, or UTF-8 bytes (`Uint8Array`, `Buffer`, `ArrayBuffer`, or another
+  `ArrayBufferView`); invalid UTF-8 throws a `SyntaxmateError` of kind
+  `InvalidInput`. `theme` options accept a `Theme` or a bundled theme name;
+  names are resolved once per highlighter.
 - `Session.line(text)` highlights the next line, passed without its `\n`, and
   returns a one-line `TokenBuffer` with line-relative offsets. `reset()` returns
   to the start-of-document state.
@@ -131,6 +134,22 @@ when unset; `modifiers` is a bitset of `BOLD`, `ITALIC`, `UNDERLINE`, and
 outermost first. Iterating a `TokenBuffer` yields token objects for convenience;
 that allocates per token.
 
+### Incomplete output
+
+A resource limit can degrade output: a line of 8 KiB or more, for example, is
+left unhighlighted, though its text is still there in the default style.
+`tokens()` reports this in `TokenBuffer.complete`. `html()` and `ansi()` return
+a plain string by default; pass `withStatus: true` to get a `Rendered`
+`{ text, complete }` instead:
+
+```js
+const { text, complete } = highlighter.html(code, { lang: 'rust', theme: 'github-dark', withStatus: true })
+if (!complete) console.warn('some lines were too long to highlight')
+```
+
+Python's `html()` and `ansi()` return a `str` subclass with the same
+`complete` attribute, and C reports it through a `complete` out-parameter.
+
 ### Class-mode HTML
 
 With `classPrefix`, HTML carries theme-independent scope classes instead of
@@ -146,8 +165,10 @@ const css = Theme.bundled('github-light').stylesheet('sm')
 Engine failures throw `SyntaxmateError`, an `Error` with a stable `kind`
 (`UnknownLanguage`, `UnknownTheme`, `InvalidGrammar`, `InvalidTheme`,
 `InvalidBundle`, `InvalidInput`, `Render`, or `Internal`) and the matching
-numeric `code` shared with the other bindings. Missing required options and
-non-string text arguments throw `TypeError`.
+numeric `code` shared with the other bindings. Missing required options,
+non-string text arguments, and non-boolean values for boolean options (such as
+`includeWrapper: 'yes'`) throw `TypeError`; `null` or `undefined` selects an
+option's default.
 
 A Rust panic aborts the WebAssembly instance and surfaces as a
 `WebAssembly.RuntimeError`; discard the module after one.

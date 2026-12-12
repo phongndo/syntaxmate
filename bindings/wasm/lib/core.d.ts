@@ -53,8 +53,12 @@ export class Theme implements Freeable {
   private constructor()
   /** Loads a bundled theme by name, such as `github-dark`. */
   static bundled(name: string): Theme
-  /** Parses a TextMate/VS Code JSON theme from a string or parsed object. */
-  static fromJson(json: string | object): Theme
+  /**
+   * Parses a TextMate/VS Code JSON theme from a string, UTF-8 bytes (such as a
+   * `Buffer` from `readFileSync`), or a parsed object. Bytes that are not valid
+   * UTF-8 throw a {@link SyntaxmateError} of kind `'InvalidInput'`.
+   */
+  static fromJson(json: string | Uint8Array | ArrayBuffer | ArrayBufferView | object): Theme
   readonly name: string
   /** The theme's default foreground and background. */
   readonly defaultStyle: Style
@@ -71,6 +75,31 @@ export interface LanguageOptions {
   /** Language ID or alias, such as `rust`, `ts`, or `py`. */
   lang: string
   theme: ThemeInput
+}
+
+/**
+ * HTML or ANSI output with its completeness, returned by
+ * {@link Highlighter.html} and {@link Highlighter.ansi} with `withStatus: true`.
+ */
+export interface Rendered {
+  /** The rendered HTML or ANSI text. */
+  readonly text: string
+  /**
+   * Whether tokenization finished within resource limits. `false` means a
+   * limit, such as the maximum line length, left part of the source
+   * unhighlighted; that text is still present, in the default style.
+   */
+  readonly complete: boolean
+}
+
+/**
+ * The `withStatus` option of {@link Highlighter.html} and
+ * {@link Highlighter.ansi}. It is kept out of {@link HtmlOptions} and
+ * {@link AnsiOptions} so a value of those types still returns a string.
+ */
+export interface StatusOptions {
+  /** Return a {@link Rendered} `{ text, complete }` instead of a string. Default `false`. */
+  withStatus?: boolean
 }
 
 export interface HtmlOptions extends LanguageOptions {
@@ -165,8 +194,16 @@ export class Highlighter implements Freeable {
   canonicalLanguage(language: string): string | null
   /** Detects a language from a file path and/or the source's first line. */
   detect(input?: { path?: string | null; source?: string }): string | null
-  html(code: string, options: HtmlOptions): string
-  ansi(code: string, options: AnsiOptions): string
+  /** Highlights `code` to escaped HTML and reports whether it is complete. */
+  html(code: string, options: HtmlOptions & { withStatus: true }): Rendered
+  /** Highlights `code` to escaped HTML. */
+  html(code: string, options: HtmlOptions & { withStatus?: false }): string
+  html(code: string, options: HtmlOptions & StatusOptions): string | Rendered
+  /** Highlights `code` to 24-bit ANSI text and reports whether it is complete. */
+  ansi(code: string, options: AnsiOptions & { withStatus: true }): Rendered
+  /** Highlights `code` to 24-bit ANSI text for terminals. */
+  ansi(code: string, options: AnsiOptions & { withStatus?: false }): string
+  ansi(code: string, options: AnsiOptions & StatusOptions): string | Rendered
   tokens(code: string, options: TokenOptions): TokenBuffer
   session(options: TokenOptions): Session
   free(): void

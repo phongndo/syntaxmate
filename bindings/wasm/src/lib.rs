@@ -8,8 +8,8 @@ use std::{cell::RefCell, collections::HashMap};
 
 use js_sys::{Array, Function, Reflect};
 use syntaxmate_boundary::{
-    AnsiOptions, BoundaryError, Engine, HtmlOptions, OffsetUnit, PackedStyle, Session, ThemeHandle,
-    TokenBuffer, TokenOptions,
+    AnsiOptions, BoundaryError, Engine, HtmlOptions, OffsetUnit, PackedStyle, Rendered, Session,
+    ThemeHandle, TokenBuffer, TokenOptions,
 };
 use wasm_bindgen::prelude::*;
 
@@ -50,6 +50,14 @@ fn options(include_scopes: bool) -> TokenOptions {
         unit: OffsetUnit::Utf16,
         include_scopes,
     }
+}
+
+/// Returns rendered output as `[text, complete]`.
+fn rendered(output: Rendered) -> Array {
+    Array::of2(
+        &JsValue::from_str(&output.text),
+        &JsValue::from_bool(output.complete),
+    )
 }
 
 fn style(style: PackedStyle) -> [u32; 3] {
@@ -93,7 +101,7 @@ impl RawEngine {
         self.0.detect(path.as_deref(), source)
     }
 
-    /// Renders escaped HTML.
+    /// Renders escaped HTML as `[text, complete]`.
     #[allow(clippy::too_many_arguments)]
     pub fn html(
         &self,
@@ -104,7 +112,7 @@ impl RawEngine {
         class: Option<String>,
         include_scopes: bool,
         class_prefix: Option<String>,
-    ) -> Result<String, JsValue> {
+    ) -> Result<Array, JsValue> {
         let options = HtmlOptions {
             include_wrapper,
             class,
@@ -113,11 +121,11 @@ impl RawEngine {
         };
         self.0
             .html(language, source, &theme.0, &options)
-            .map(|output| output.text)
+            .map(rendered)
             .map_err(to_js)
     }
 
-    /// Renders 24-bit ANSI text.
+    /// Renders 24-bit ANSI text as `[text, complete]`.
     pub fn ansi(
         &self,
         language: &str,
@@ -126,7 +134,7 @@ impl RawEngine {
         colors: bool,
         sanitize_control_characters: bool,
         include_default_background: bool,
-    ) -> Result<String, JsValue> {
+    ) -> Result<Array, JsValue> {
         let options = AnsiOptions {
             colors,
             sanitize_control_characters,
@@ -134,7 +142,7 @@ impl RawEngine {
         };
         self.0
             .ansi(language, source, &theme.0, &options)
-            .map(|output| output.text)
+            .map(rendered)
             .map_err(to_js)
     }
 

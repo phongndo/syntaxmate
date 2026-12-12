@@ -7,7 +7,11 @@ import {
   loadBundleSync,
   SyntaxmateError,
   Theme,
+  type AnsiOptions,
   type ErrorKind,
+  type HtmlOptions,
+  type Rendered,
+  type StatusOptions,
   type Style,
   type Token,
   TokenBuffer,
@@ -22,7 +26,30 @@ export async function main(): Promise<void> {
   own.free()
   const html: string = highlighter.html('x', { lang: 'rust', theme: 'github-dark', class: null })
   const ansi: string = highlighter.ansi('x', { lang: 'rust', theme: 'github-dark', colors: false })
+  const plain: string = highlighter.html('x', { lang: 'rust', theme: 'github-dark', withStatus: false })
+  const rendered: Rendered = highlighter.html('x', { lang: 'rust', theme: 'github-dark', withStatus: true })
+  const { text, complete }: { text: string; complete: boolean } = highlighter.ansi('x', {
+    lang: 'rust',
+    theme: 'github-dark',
+    withStatus: true,
+  })
+  // Options typed without `withStatus` still return a string.
+  const htmlOptions: HtmlOptions = { lang: 'rust', theme: 'github-dark' }
+  const ansiOptions: AnsiOptions = { lang: 'rust', theme: 'github-dark' }
+  const strings: [string, string] = [highlighter.html('x', htmlOptions), highlighter.ansi('x', ansiOptions)]
+  const statusOptions: HtmlOptions & StatusOptions = { ...htmlOptions, withStatus: complete }
+  const either: string | Rendered = highlighter.html('x', statusOptions)
+  // @ts-expect-error a non-literal `withStatus` may return either form.
+  const notKnown: string = highlighter.html('x', statusOptions)
+  // @ts-expect-error `withStatus: true` returns a Rendered, not a string.
+  const notString: string = highlighter.ansi('x', { lang: 'rust', theme: 'github-dark', withStatus: true })
+  // @ts-expect-error the result's fields are read-only.
+  rendered.complete = false
+  void [plain, text, strings, either, notKnown, notString]
   const lang: string | null = highlighter.detect({ path: 'a.rs' }) ?? highlighter.detect()
+  for (const json of ['{}', new Uint8Array(), new ArrayBuffer(0), new DataView(new ArrayBuffer(0))]) {
+    Theme.fromJson(json).free()
+  }
   {
     using theme = Theme.fromJson({ name: 'x' })
     const tokens: TokenBuffer = highlighter.tokens('x', { lang: 'rust', theme })

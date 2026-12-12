@@ -57,6 +57,27 @@ HTML options (keyword-only) are `include_wrapper`, `wrapper_class`,
 cannot inject escape sequences), and `include_default_background`. See
 [rendering](https://github.com/phongndo/syntaxmate/blob/main/docs/rendering.md) for their exact behavior.
 
+`Theme.from_json` decodes `bytes` and `bytearray` as UTF-8; invalid UTF-8
+raises `InvalidInputError`.
+
+### Incomplete output
+
+`html()` and `ansi()` return a `Rendered`, a `str` subclass whose `complete`
+attribute is `False` when a resource limit degraded the output. For example, a
+line of 8 KiB or more is left unhighlighted: its text is still there, in the
+default style.
+
+```python
+out = hl.html(code, "rust")
+if not out.complete:
+    log.warning("some lines were too long to highlight")
+```
+
+`Rendered` otherwise behaves as a `str`. Operations that build a new string,
+such as `+`, slicing, or `strip()`, return a plain `str` without `complete`.
+JavaScript reports the same flag when you pass `withStatus: true`, and C through
+its `complete` out-parameter.
+
 ### Tokens
 
 `tokens()` returns flat arrays instead of one Python object per token. Each
@@ -160,8 +181,9 @@ symlinks into `assets/` because maturin rejects `../` paths in `license-files`;
 the sdist stores their contents.
 
 The tests include the shared [conformance fixtures](https://github.com/phongndo/syntaxmate/blob/main/bindings/conformance/README.md):
-every case must match the reference HTML, class-mode HTML, ANSI, token buffers
-in all three offset units, scopes, and session output exactly.
+every case must match the reference HTML, class-mode HTML, ANSI, their
+`complete` flags, token buffers in all three offset units, scopes, and session
+output exactly.
 
 ## Benchmark
 
