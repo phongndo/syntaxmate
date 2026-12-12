@@ -56,7 +56,9 @@ Fallible public operations return structured [`Error`](../src/error.rs) payloads
 Match their kinds and access context through their accessors; display text is
 for people. Engine errors stay private and are mapped at the facade. Explicit
 registry validation reports missing includes; opt-in `validate_regexes()` reports
-parser diagnostics while loading and tokenization remain permissive.
+parser diagnostics while loading and tokenization remain permissive. Likewise,
+`Theme::validate_json` reports theme content that `Theme::from_json` skips or
+ignores as vscode-textmate does.
 
 Exact ordered scopes, UTF-8 byte ranges, resolved styles, detection metadata,
 and completion status are observable. Regex bytecode, rule IDs, cache layout,

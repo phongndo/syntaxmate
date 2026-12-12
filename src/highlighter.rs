@@ -41,13 +41,65 @@ impl ThemeInner {
 }
 
 impl Theme {
-    /// Parses a TextMate JSON theme, returning [`Error::Theme`] for invalid input.
+    /// Parses a VS Code JSON theme, returning [`Error::Theme`] only for
+    /// malformed JSON or a top level that is not an object.
+    ///
+    /// Rules come from `tokenColors`, or from a tmTheme-style `settings`
+    /// array when `tokenColors` is absent. Loading and matching follow
+    /// vscode-textmate, so themes render as they do in VS Code and Shiki.
+    /// Content vscode-textmate tolerates is tolerated here too:
+    ///
+    /// - A rule that is not an object or has no `settings` is skipped.
+    /// - An invalid color is ignored, as is a translucent one without an
+    ///   opaque `editor.background`.
+    /// - `fontStyle` words other than `italic`, `bold`, `underline`, and
+    ///   `strikethrough` are ignored. They are case-sensitive, so `"Bold"`
+    ///   clears inherited styles like `"normal"`.
+    /// - Selectors are kept as written and split on single spaces. A
+    ///   selector that no real scope can match, such as `.punctuation` or one
+    ///   containing `|`, simply never applies.
+    /// - An empty selector in a scope list sets the theme defaults.
+    ///
+    /// Use [`Theme::validate_json`] to find what was skipped or ignored.
     pub fn from_json(json: &str) -> Result<Self> {
         TextMateTheme::from_json(json)
             .map(|theme| Self {
                 inner: ThemeInner::Owned(Arc::new(theme)),
             })
             .map_err(Error::Theme)
+    }
+
+    /// Checks theme JSON for content that [`Theme::from_json`] tolerates,
+    /// returning the first problem found.
+    ///
+    /// This opt-in check does not change loading. It reports rules skipped
+    /// for missing `settings`, ignored colors and `fontStyle` words, and
+    /// selectors that use unusual syntax or are unlikely to do what was
+    /// meant: empty components from repeated spaces or tabs, misplaced `>`
+    /// combinators, commas inside a `scope` array entry, and empty list
+    /// entries that set the theme defaults. Colors report
+    /// [`ThemeErrorKind::InvalidColor`](crate::ThemeErrorKind::InvalidColor)
+    /// with the offending value, other problems
+    /// [`ThemeErrorKind::InvalidRule`](crate::ThemeErrorKind::InvalidRule),
+    /// and malformed JSON fails as it does in `from_json`.
+    ///
+    /// ```
+    /// use syntaxmate::{Error, Theme, ThemeErrorKind};
+    /// let json = r##"{"tokenColors":[
+    ///     {"scope":"comment","settings":{"foreground":"inherit","fontStyle":"italic"}}
+    /// ]}"##;
+    /// let theme = Theme::from_json(json)?;
+    /// assert!(theme.resolve_scope_names(&["comment"]).foreground.is_none());
+    /// match Theme::validate_json(json) {
+    ///     Err(Error::Theme(error)) => {
+    ///         assert_eq!(error.kind(), &ThemeErrorKind::InvalidColor("inherit".into()));
+    ///     }
+    ///     result => panic!("expected a color diagnostic: {result:?}"),
+    /// }
+    /// # Ok::<(), syntaxmate::Error>(())
+    /// ```
+    pub fn validate_json(json: &str) -> Result<()> {
+        TextMateTheme::validate_json(json).map_err(Error::Theme)
     }
 
     /// Loads a bundled theme by name, returning an error for an unknown name.
@@ -68,7 +120,7 @@ impl Theme {
     }
 
     #[cfg(feature = "html")]
-    pub(crate) fn rendering_rules(&self) -> impl Iterator<Item = (&str, Style, bool)> {
+    pub(crate) fn rendering_rules(&self) -> Vec<crate::theme::RenderingRule> {
         self.inner.get().rendering_rules()
     }
 

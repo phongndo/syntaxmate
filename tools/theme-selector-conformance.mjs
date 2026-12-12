@@ -36,17 +36,26 @@ for (const file of themeFiles) {
   console.log(`${themeName}: ${stacks.length} selector cases match vscode-textmate`)
 }
 
+const edgeCases = edgeCaseConformance()
+await checkGeneratedTheme('edge-cases', edgeCases)
+checked += edgeCases.stacks.length
+console.log(`edge-cases: ${edgeCases.stacks.length} hand-written selector cases match vscode-textmate`)
+
 const randomized = randomizedConformance(0x53594e54, 512, 4000)
-const randomThemePath = path.join(os.tmpdir(), `syntaxmate-random-theme-${process.pid}.json`)
-await fs.writeFile(randomThemePath, JSON.stringify(randomized.theme))
-try {
-  await checkTheme('seeded-random', randomized.theme, randomized.stacks, randomThemePath)
-} finally {
-  await fs.rm(randomThemePath, { force: true })
-}
+await checkGeneratedTheme('seeded-random', randomized)
 checked += randomized.stacks.length
 console.log(`seeded-random: ${randomized.stacks.length} generated selector cases match vscode-textmate`)
-console.log(`ok: ${checked} resolved style cases across ${themeFiles.length} themes plus seeded random rules`)
+console.log(`ok: ${checked} resolved style cases across ${themeFiles.length} themes plus edge-case and seeded random rules`)
+
+async function checkGeneratedTheme(themeName, { theme, stacks }) {
+  const themePath = path.join(os.tmpdir(), `syntaxmate-${themeName}-theme-${process.pid}.json`)
+  await fs.writeFile(themePath, JSON.stringify(theme))
+  try {
+    await checkTheme(themeName, theme, stacks, themePath)
+  } finally {
+    await fs.rm(themePath, { force: true })
+  }
+}
 
 async function checkTheme(themeName, theme, stacks, rustThemeName) {
   const grammarSource = {
@@ -111,7 +120,13 @@ function randomizedConformance(seed, ruleCount, stackCount) {
   const pick = values => values[Math.floor(random() * values.length)]
   const heads = ['entity', 'support', 'variable', 'constant', 'markup', 'meta', 'keyword', 'string']
   const tails = ['name', 'function', 'character', 'quoted', 'bold', 'control', 'member', 'definition']
-  const scope = () => `${pick(heads)}.${pick(tails)}.${Math.floor(random() * 12)}`
+  // One to four segments, so shallow parent-scoped rules meet deeper plain
+  // rules for the same scopes.
+  const scope = () => {
+    const depth = pick([1, 2, 2, 3, 3, 3, 4, 4])
+    const segments = [pick(heads), pick(tails), String(Math.floor(random() * 12)), pick(tails)]
+    return segments.slice(0, depth).join('.')
+  }
   const colors = ['#123456', '#abcdef', '#ff9492', '#91cbff', '#dbb7ff', '#00aa44']
   const styles = ['', 'bold', 'italic', 'underline', 'bold italic', 'strikethrough']
   const tokenColors = []
@@ -148,22 +163,95 @@ function conformanceStacks(theme) {
   const unique = new Map()
   const add = scopes => unique.set(JSON.stringify(scopes), scopes)
   add(['meta.unmatched.syntaxmate-oracle'])
+  const selectors = []
   for (const rule of theme.tokenColors ?? []) {
-    let selectors = typeof rule.scope === 'string'
+    let raws = typeof rule.scope === 'string'
       ? rule.scope.replace(/^,+|,+$/g, '').split(',')
       : Array.isArray(rule.scope) ? rule.scope.flatMap(scope => scope.split(',')) : []
-    for (const raw of selectors) {
+    for (const raw of raws) {
       const parts = raw.trim().split(/\s+/).filter(Boolean)
       if (!parts.length) continue
-      const target = parts.at(-1)
-      const parents = parts.slice(0, -1).filter(part => part !== '>')
-      add([...parents, target])
-      add([...parents, `${target}.syntaxmate-oracle-child`])
-      if (parents.length) add([parents[0], 'meta.intermediate.syntaxmate-oracle', ...parents.slice(1), target])
-      add([`not-${target}`])
+      selectors.push({ target: parts.at(-1), parents: parts.slice(0, -1).filter(part => part !== '>') })
+    }
+  }
+  for (const { target, parents } of selectors) {
+    add([...parents, target])
+    add([...parents, `${target}.syntaxmate-oracle-child`])
+    if (parents.length) add([parents[0], 'meta.intermediate.syntaxmate-oracle', ...parents.slice(1), target])
+    add([`not-${target}`])
+    if (!parents.length) continue
+    // A parent-scoped rule under a deeper plain rule: the deeper rule wins.
+    for (const other of selectors) {
+      if (!other.parents.length && other.target.startsWith(`${target}.`)) add([...parents, other.target])
     }
   }
   return [...unique.values()]
+}
+
+function edgeCaseConformance() {
+  // Selector shapes and lenient-loading cases the bundled themes lack.
+  const tokenColors = [
+    // A shallow parent-scoped rule and a deeper plain rule for the same scope.
+    { scope: 'markup.heading entity', settings: { foreground: '#ff0000', fontStyle: 'underline' } },
+    { scope: 'entity.name', settings: { fontStyle: 'bold' } },
+    { scope: 'markup.heading entity.name.tag', settings: { background: '#303030' } },
+    // Equally specific parent-scoped rules prefer the lower-sorting parents.
+    { scope: 'z.a meta.x', settings: { foreground: '#111111' } },
+    { scope: 'a.b meta.x', settings: { foreground: '#222222' } },
+    // `>` counts toward the parent count.
+    { scope: 'p > q', settings: { foreground: '#333333' } },
+    { scope: 'p r q', settings: { foreground: '#444444' } },
+    // Selectors split on single spaces, and a list entry is one selector.
+    { scope: 'u  v', settings: { foreground: '#555555' } },
+    { scope: ['w, x'], settings: { foreground: '#666666' } },
+    // Empty selectors set the defaults; an empty list adds nothing.
+    { scope: ',', settings: { background: '#202020' } },
+    { scope: [], settings: { foreground: '#777777' } },
+    // Rules without settings are skipped, unusable colors are ignored, and
+    // font style words are case-sensitive.
+    { scope: 'keyword' },
+    { scope: 'keyword', settings: { foreground: 'red', fontStyle: 'Bold italic' } },
+    { scope: 'keyword.control', settings: { fontStyle: 'bold' } },
+    { scope: 'keyword.control.flow', settings: { fontStyle: 'Bold' } },
+    { scope: 'string', settings: { foreground: '#+f+f+f', background: 'inherit' } },
+    // Unusual selectors are kept as written.
+    { scope: '.leading', settings: { foreground: '#888888' } },
+    { scope: '@at |pipe', settings: { foreground: '#999999' } },
+  ]
+  const stacks = [
+    ['markup.heading', 'entity.name.x'],
+    ['markup.heading', 'entity.other'],
+    ['markup.heading', 'entity.name.tag.x'],
+    ['entity.name.x'],
+    ['a.b', 'z.a', 'meta.x'],
+    ['z.a', 'c.d', 'meta.x'],
+    ['a.b', 'c.d', 'meta.x.q'],
+    ['p', 'q'],
+    ['p', 'r', 'q'],
+    ['r', 'p', 'q'],
+    ['u', 'v'],
+    ['v'],
+    ['w,', 'x'],
+    ['w', 'x'],
+    ['x'],
+    ['keyword'],
+    ['keyword.control'],
+    ['keyword.control.flow'],
+    ['keyword.other'],
+    ['string'],
+    ['.leading'],
+    ['.leading.x'],
+    ['leading'],
+    ['@at', '|pipe'],
+    ['|pipe'],
+    ['meta.unmatched'],
+  ]
+  const theme = {
+    name: 'Syntaxmate selector edge cases',
+    colors: { 'editor.foreground': '#eeeeee', 'editor.background': '#101010' },
+    tokenColors,
+  }
+  return { theme, stacks }
 }
 
 function decode(metadata, colorMap, editorBackground) {
