@@ -254,8 +254,10 @@ impl Catalog {
     /// Detects by path, modeline, grammar `firstLineMatch`, then shebang interpreter.
     ///
     /// Pass `None` for an unknown path. Only the first logical line is inspected,
-    /// up to 4 KiB at a UTF-8 boundary. Emacs `-*- mode -*-`/`mode:`, Vim `ft=`
-    /// and `filetype=` names resolve through aliases. Grammar patterns use the
+    /// up to 4 KiB at a UTF-8 boundary. Emacs `-*- mode -*-` and `-*- …; mode: name; … -*-`
+    /// lines, and Vim `ft=` and `filetype=` options, resolve through aliases. As in
+    /// Vim, a modeline starts with `vi:` or `vim:` at the start of the line or
+    /// after a space or tab, or `ex:` after a space or tab. Grammar patterns use the
     /// Oniguruma-compatible engine. Patterns longer than 4 KiB are
     /// skipped; each search gets 10,000 steps and at most 100 patterns are tried.
     /// Unsupported or exhausted patterns are nonmatches. First matching pattern
@@ -272,30 +274,11 @@ impl Catalog {
             end -= 1;
         }
         let line = source[..end].split(['\n', '\r']).next().unwrap_or_default();
-        if let Some((_, rest)) = line.split_once("-*-")
-            && let Some((mode, _)) = rest.split_once("-*-")
-        {
-            let mode = mode
-                .trim()
-                .strip_prefix("mode:")
-                .unwrap_or(mode)
-                .split(';')
-                .next()?
-                .trim();
-            if let Some(language) = self.canonical_language(mode) {
-                return Some(language);
-            }
+        if let Some(language) = emacs_mode(line).and_then(|mode| self.canonical_language(mode)) {
+            return Some(language);
         }
-        if line.contains("vim:") || line.contains("vi:") || line.contains("ex:") {
-            for word in line.split_whitespace() {
-                if let Some(mode) = word
-                    .strip_prefix("ft=")
-                    .or_else(|| word.strip_prefix("filetype="))
-                    && let Some(language) = self.canonical_language(mode.trim_end_matches(':'))
-                {
-                    return Some(language);
-                }
-            }
+        if let Some(language) = vim_filetype(line).and_then(|mode| self.canonical_language(mode)) {
+            return Some(language);
         }
         for (index, entry) in self
             .0
@@ -423,6 +406,56 @@ pub struct AssetLicense {
     pub source_revision: String,
 }
 
+/// The mode named by an Emacs `-*- … -*-` file-variables line.
+fn emacs_mode(line: &str) -> Option<&str> {
+    let (_, rest) = line.split_once("-*-")?;
+    let (variables, _) = rest.split_once("-*-")?;
+    if !variables.contains(':') {
+        return Some(variables.trim());
+    }
+    variables.split(';').find_map(|variable| {
+        let (name, value) = variable.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("mode")
+            .then(|| value.trim())
+    })
+}
+
+/// The last `ft=` or `filetype=` value in a Vim modeline, found as Vim finds it.
+fn vim_filetype(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let options = line.char_indices().find_map(|(index, _)| {
+        let after_blank = index > 0 && matches!(bytes[index - 1], b' ' | b'\t');
+        if index > 0 && !after_blank {
+            return None;
+        }
+        let rest = &line[index..];
+        ["vi:", "vim:", "Vim:"]
+            .into_iter()
+            .chain(after_blank.then_some("ex:"))
+            .find_map(|marker| rest.strip_prefix(marker))
+    })?;
+    let options = options.trim_start_matches([' ', '\t']);
+    // `vim: set ft=c ts=4 :` ends at the colon; `vim:ft=c:ts=4` uses colons as separators.
+    let (options, colon_separates) = match options
+        .strip_prefix("set ")
+        .or_else(|| options.strip_prefix("se "))
+    {
+        Some(set) => (set.split(':').next().unwrap_or_default(), false),
+        None => (options, true),
+    };
+    options
+        .split(|character: char| {
+            character == ' ' || character == '\t' || (colon_separates && character == ':')
+        })
+        .filter_map(|option| {
+            option
+                .strip_prefix("ft=")
+                .or_else(|| option.strip_prefix("filetype="))
+        })
+        .next_back()
+}
+
 #[cfg(all(test, feature = "bundled-grammars"))]
 mod tests {
     use super::*;
@@ -444,6 +477,22 @@ mod tests {
             catalog.detect(None, "// vim: set filetype=rust:"),
             Some("rust")
         );
+        for (line, language) in [
+            ("# vim:ft=python", Some("python")),
+            ("vi:ft=python", Some("python")),
+            ("# vim:ft=python:ts=4", Some("python")),
+            ("# vim: set ts=4 ft=ruby :", Some("ruby")),
+            ("/* vim: ft=c */", Some("c")),
+            ("# vim: ft=c ft=python", Some("python")),
+            ("# -*- coding: utf-8; mode: python -*-", Some("python")),
+            ("# -*- Mode: python; tab-width: 4 -*-", Some("python")),
+            ("# -*- python -*-", Some("python")),
+            ("let regex: ft=c", None),
+            ("ex: ft=c", None),
+            ("#vim: ft=c", None),
+        ] {
+            assert_eq!(catalog.detect(None, line), language, "{line}");
+        }
         assert_eq!(catalog.detect(None, "\n#!/bin/bash"), None);
         assert_eq!(
             catalog.detect(None, &format!("{}#!/bin/bash", "é".repeat(4096))),

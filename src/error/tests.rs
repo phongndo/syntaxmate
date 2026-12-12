@@ -279,6 +279,44 @@ fn diagnostic_causes_are_matchable() {
     }
 }
 
+#[cfg(feature = "diagnostics")]
+#[test]
+fn diagnostic_positions_are_checked_the_same_way_by_every_engine() {
+    use crate::{
+        DiagnosticErrorKind,
+        diagnostics::{RegexAnchorContext, RegexEngine, match_regex},
+    };
+    for engine in [RegexEngine::Auto, RegexEngine::Dfa, RegexEngine::Fallback] {
+        for from in [1, 3] {
+            let Err(Error::Diagnostic(error)) =
+                match_regex("a", "é", from, RegexAnchorContext::default(), engine, 100)
+            else {
+                panic!("{engine:?} accepted start {from}");
+            };
+            assert_eq!(
+                error.kind(),
+                DiagnosticErrorKind::InvalidStart,
+                "{engine:?}"
+            );
+            assert_eq!(error.position(), Some(from));
+        }
+        for continuation in [1, 3, usize::MAX] {
+            let anchors = RegexAnchorContext {
+                continuation_position: Some(continuation),
+                ..RegexAnchorContext::default()
+            };
+            let report = match_regex("\\G", "é", 0, anchors, engine, 100).unwrap();
+            assert_eq!(report.matched, None, "{engine:?} at {continuation}");
+        }
+        let anchors = RegexAnchorContext {
+            continuation_position: Some(2),
+            ..RegexAnchorContext::default()
+        };
+        let report = match_regex("\\G", "é", 0, anchors, engine, 100).unwrap();
+        assert_eq!(report.matched, Some(2..2), "{engine:?}");
+    }
+}
+
 #[test]
 fn bundle_kinds_hide_private_codec_types() {
     use crate::{BundleError, BundleErrorKind};

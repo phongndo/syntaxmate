@@ -88,11 +88,37 @@ impl Default for GrammarLimits {
 }
 
 /// A collection of TextMate JSON grammars and their external include scopes.
-#[derive(Debug, Clone)]
+///
+/// A clone is a separate registry: it accepts the [`GrammarId`]s the original
+/// had issued when it was cloned, but not ids either one issues afterwards.
+#[derive(Debug)]
 pub struct GrammarRegistry {
     id: u64,
+    /// Registries this one was cloned from, each with its grammar count at the
+    /// time. Their ids below that count name the same grammars here, because
+    /// registries only append.
+    ancestors: Vec<(u64, usize)>,
     limits: GrammarLimits,
     inner: EngineGrammarSet,
+}
+
+impl Clone for GrammarRegistry {
+    fn clone(&self) -> Self {
+        let mut ancestors = self.ancestors.clone();
+        if !self.inner.is_empty() {
+            ancestors.push((self.id, self.inner.len()));
+        }
+        Self {
+            id: next_registry_id(),
+            ancestors,
+            limits: self.limits,
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+fn next_registry_id() -> u64 {
+    NEXT_REGISTRY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Default for GrammarRegistry {
@@ -107,11 +133,16 @@ impl GrammarRegistry {
         Self::with_limits(GrammarLimits::default())
     }
 
-    /// Creates an empty registry with the supplied limits, clamped to at least one.
+    /// Creates an empty registry with the supplied limits.
+    ///
+    /// Each limit is raised to at least one, and `max_grammars` is capped at
+    /// 65,535.
     pub fn with_limits(mut limits: GrammarLimits) -> Self {
-        limits.max_grammars = limits.max_grammars.min(u16::MAX as usize);
+        limits.max_grammar_bytes = limits.max_grammar_bytes.max(1);
+        limits.max_grammars = limits.max_grammars.clamp(1, u16::MAX as usize);
         Self {
-            id: NEXT_REGISTRY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            id: next_registry_id(),
+            ancestors: Vec::new(),
             limits,
             inner: EngineGrammarSet::new(),
         }
@@ -205,6 +236,18 @@ impl GrammarRegistry {
             .validate_include_graph()
             .map_err(crate::error::grammar_validation_error)
     }
+
+    /// Whether `root` was issued by this registry, or by one it was cloned
+    /// from before the clone.
+    fn issued(&self, root: GrammarId) -> bool {
+        let index = usize::from(root.inner.0);
+        let ours = root.registry == self.id
+            || self
+                .ancestors
+                .iter()
+                .any(|&(id, count)| id == root.registry && index < count);
+        ours && self.inner.grammar(root.inner).is_some()
+    }
 }
 
 /// Opaque identity of a grammar in one [`GrammarRegistry`].
@@ -242,7 +285,7 @@ impl PreparedLanguage {
     /// exceeds the hard preparation bounds; direct [`Tokenizer`] construction
     /// remains available for such inputs.
     pub fn new(registry: &GrammarRegistry, root: GrammarId) -> Result<Self> {
-        if root.registry != registry.id || registry.inner.grammar(root.inner).is_none() {
+        if !registry.issued(root) {
             return Err(Error::Grammar(crate::GrammarError::new(
                 None,
                 crate::GrammarErrorKind::ForeignGrammarId,
@@ -409,7 +452,7 @@ impl Tokenizer {
         root: GrammarId,
         options: TokenizerOptions,
     ) -> Result<Self> {
-        if root.registry != registry.id || registry.inner.grammar(root.inner).is_none() {
+        if !registry.issued(root) {
             return Err(Error::Grammar(crate::GrammarError::new(
                 None,
                 crate::GrammarErrorKind::ForeignGrammarId,
@@ -1077,6 +1120,63 @@ mod tests {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         state.hash(&mut hasher);
         hasher.finish()
+    }
+
+    #[test]
+    fn a_cloned_registry_accepts_only_ids_issued_before_the_clone() {
+        let grammar = |scope: &str| format!(r#"{{"scopeName":"{scope}","patterns":[]}}"#);
+        let mut original = GrammarRegistry::new();
+        let shared = original.add_json(&grammar("source.shared")).unwrap();
+        let mut clone = original.clone();
+        let late = original.add_json(&grammar("source.late")).unwrap();
+        let own = clone.add_json(&grammar("source.own")).unwrap();
+        let mut grandchild = clone.clone();
+        let deeper = grandchild.add_json(&grammar("source.deeper")).unwrap();
+
+        let accepts =
+            |registry: &GrammarRegistry, root| PreparedLanguage::new(registry, root).is_ok();
+        assert!(
+            accepts(&original, shared) && accepts(&clone, shared) && accepts(&grandchild, shared)
+        );
+        assert!(accepts(&original, late));
+        assert!(accepts(&clone, own) && accepts(&grandchild, own));
+        assert!(accepts(&grandchild, deeper));
+        for (registry, root) in [
+            (&clone, late),
+            (&original, own),
+            (&clone, deeper),
+            (&original, deeper),
+        ] {
+            assert!(
+                matches!(
+                    Tokenizer::new(registry, root, TokenizerOptions::default()),
+                    Err(Error::Grammar(error))
+                        if matches!(error.kind(), crate::GrammarErrorKind::ForeignGrammarId)
+                ),
+                "{root:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_registry_limits_are_raised_to_one() {
+        let mut registry = GrammarRegistry::with_limits(GrammarLimits {
+            max_grammar_bytes: 0,
+            max_grammars: 0,
+        });
+        assert!(registry.add_json("").is_err());
+        let mut registry = GrammarRegistry::with_limits(GrammarLimits {
+            max_grammar_bytes: 4096,
+            max_grammars: 0,
+        });
+        registry
+            .add_json(r#"{"scopeName":"source.one","patterns":[]}"#)
+            .unwrap();
+        assert!(
+            registry
+                .add_json(r#"{"scopeName":"source.two","patterns":[]}"#)
+                .is_err()
+        );
     }
 
     #[test]
